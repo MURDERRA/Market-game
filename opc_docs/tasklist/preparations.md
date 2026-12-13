@@ -23,21 +23,13 @@
   - Acceptance: Создана папка `backend/app/` с `__init__.py`, `main.py` (FastAPI app), `config/loader.py`, `db/` с `base.py` и `session.py`, `tests/` с `conftest.py`, `test_health.py`
   - Links: `git commit 4de5ea0`
 
-- [ ] **Создать Health endpoint**
-  - Acceptance: `GET /health` возвращает `{"status": "ok", "version": "0.1.0"}`, роутер в `backend/app/api/routes/health.py`
-  - Links: `backend/app/api/routes/health.py`
+- [x] **Создать Health endpoint**
+  - Acceptance: `GET /health` возвращает `{"status": "ok", "version": "0.1.0"}`, роутер в `backend/app/api/routes/health.py`, тест проходит
+  - Links: `git commit 4de5ea0` (создан в рамках задачи #5)
 
-- [ ] **Создать 8 файлов конфигов (структура YAML/JSON, без данных)**
-  - Acceptance: Все 8 файлов созданы в `catalog/` и `config/` с правильной структурой (см. PRD §4), YAML парсится без ошибок
-    - `catalog/products.yaml` — структуры товаров
-    - `catalog/suppliers.yaml` — структуры поставщиков
-    - `catalog/locations.yaml` — структуры локаций
-    - `catalog/store_formats.yaml` — форматы точек
-    - `catalog/owner_skills.yaml` — навыки владельца
-    - `catalog/start_scenarios.yaml` — стартовые сценарии
-    - `config/living_cost.yaml` — личные расходы
-    - `config/game.yaml` — настройки игры
-  - Links: all 8 config files in `opc_docs/catalog/` and `opc_docs/config/`
+- [x] **Создать 8 файлов конфигов (структура YAML/JSON, без данных)**
+  - Acceptance: Все 8 файлов созданы в catalog/ и config/ с правильной структурой, YAML парсится без ошибок
+  - Links: `git commit 2366113`
 
 - [ ] **Создать justfile с учетом fish shell**
   - Acceptance: `justfile` содержит команды `backend`, `frontend`, `dev`, `install`, `test`, `lint`, `migrate`, `generate-api`, `clean`, с `source .venv/bin/activate.fish`
