@@ -19,9 +19,9 @@
   - Acceptance: ruff configured in pyproject.toml (lint + format), `ruff check .` проходит без ошибок
   - Links: pyproject.toml ruff config section, `git commit 844077b`
 
-- [ ] **Создать структуру бэкенда (FastAPI + SQLAlchemy 2.x)**
-  - Acceptance: Создана папка `backend/app/` с `__init__.py`, `main.py` (FastAPI app), `config/loader.py` (пока пустой), `db/` с `base.py` и `session.py`, `tests/` с `conftest.py`
-  - Links: `backend/app/main.py`, `backend/app/db/base.py`, `backend/app/db/session.py`, `backend/tests/conftest.py`
+- [x] **Создать структуру бэкенда (FastAPI + SQLAlchemy 2.x)**
+  - Acceptance: Создана папка `backend/app/` с `__init__.py`, `main.py` (FastAPI app), `config/loader.py`, `db/` с `base.py` и `session.py`, `tests/` с `conftest.py`, `test_health.py`
+  - Links: `git commit 4de5ea0`
 
 - [ ] **Создать Health endpoint**
   - Acceptance: `GET /health` возвращает `{"status": "ok", "version": "0.1.0"}`, роутер в `backend/app/api/routes/health.py`
