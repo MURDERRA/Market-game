@@ -3,9 +3,9 @@
 **Ticket:** preparations
 **Status:** TASKLIST_READY
 
-- [ ] **Инициализировать git-репозиторий**
+- [x] **Инициализировать git-репозиторий**
   - Acceptance: Repo initialized with initial commit, `.gitignore` добавлен для Python, Node, IDE, OS
-  - Links: `.gitignore` created, `git init` executed
+  - Links: `.gitignore` updated (Node, IDE, OS patterns added), `git commit 5e1af16`
 
 - [ ] **Проверить структуру папок проекта**
   - Acceptance: Главная папка `/home/murderra/Projects/Market-game/` существует, проверены подпапки `backend/`, `frontend/`, `catalog/`, `config/` (justfile и Makefile создаются/проверяются внутри этой папки)
