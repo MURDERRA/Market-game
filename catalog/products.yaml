@@ -1,0 +1,4 @@
+# Каталог товаров — только структура, без заполнения данными
+# Поля: id, name, category, base_buy_price_cents, base_sell_price_cents,
+#       base_demand_per_day, elasticity, perishable, substitutes[]
+products: []

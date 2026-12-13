@@ -1,0 +1,4 @@
+# Каталог локаций — только структура, без заполнения данными
+# Поля: id, name, district_type, traffic_base, rent_cents_per_day,
+#       demand_modifiers (по категориям), nearby_store_ids[]
+locations: []

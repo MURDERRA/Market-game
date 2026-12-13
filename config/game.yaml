@@ -1,0 +1,6 @@
+# Настройки игры — только структура, без заполнения данными
+seed: null
+adaptation_window_days: 0
+withdrawal_expense_buffer_days: 0
+automation_daily_budget_limit_cents: 0
+automation_max_order_qty: 0

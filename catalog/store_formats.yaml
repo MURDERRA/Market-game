@@ -1,0 +1,5 @@
+# Форматы точек — только структура, без заполнения данными
+# Ключи: kiosk, shop, supermarket
+# Поля: name, assortment_limit, capacity, traffic_multiplier,
+#       automation_level, daily_expenses_cents
+formats: {}

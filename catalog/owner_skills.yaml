@@ -1,0 +1,3 @@
+# Навыки владельца — только структура, без заполнения данными
+# Поля: id, name, levels[] (level, effects, price_cents)
+skills: []

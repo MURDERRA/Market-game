@@ -1,0 +1,4 @@
+# Каталог поставщиков — только структура, без заполнения данными
+# Поля: id, name, profile (premium_fast/economy_slow/wholesale_bulk),
+#       lead_time_days, min_order_qty, price_modifier, volume_discount_tiers[]
+suppliers: []
