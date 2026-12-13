@@ -15,9 +15,9 @@
   - Acceptance: `pyproject.toml` с зависимостями (FastAPI, SQLAlchemy 2.x, Alembic, pytest, Hypothesis, ruff, uvicorn), `.venv/` создан, `source .venv/bin/activate.fish` работает в fish shell
   - Links: `pyproject.toml` created, venv initialized, `git commit 844077b`
 
-- [ ] **Создать конфигурацию ruff**
-  - Acceptance: `ruff` configured in `pyproject.toml` (lint + format), `ruff check .` проходит без ошибок
-  - Links: `pyproject.toml` ruff config section
+- [x] **Создать конфигурацию ruff**
+  - Acceptance: ruff configured in pyproject.toml (lint + format), `ruff check .` проходит без ошибок
+  - Links: pyproject.toml ruff config section, `git commit 844077b`
 
 - [ ] **Создать структуру бэкенда (FastAPI + SQLAlchemy 2.x)**
   - Acceptance: Создана папка `backend/app/` с `__init__.py`, `main.py` (FastAPI app), `config/loader.py` (пока пустой), `db/` с `base.py` и `session.py`, `tests/` с `conftest.py`
