@@ -7,9 +7,9 @@
   - Acceptance: Repo initialized with initial commit, `.gitignore` добавлен для Python, Node, IDE, OS
   - Links: `.gitignore` updated (Node, IDE, OS patterns added), `git commit 5e1af16`
 
-- [ ] **Проверить структуру папок проекта**
-  - Acceptance: Главная папка `/home/murderra/Projects/Market-game/` существует, проверены подпапки `backend/`, `frontend/`, `catalog/`, `config/` (justfile и Makefile создаются/проверяются внутри этой папки)
-  - Links: `Market-game/` directory structure (subfolders verified)
+- [x] **Проверить структуру папок проекта**
+  - Acceptance: Главная папка `/home/murderra/Projects/Market-game/` существует, созданы подпапки `backend/`, `frontend/`, `catalog/`, `config/` (justfile и Makefile созданы внутри этой папки)
+  - Links: `Market-game/` directory structure (subfolders created)
 
 - [ ] **Настроить venv и зависимости бэкенда**
   - Acceptance: `pyproject.toml` с зависимостями (FastAPI, SQLAlchemy 2.x, Alembic, pytest, Hypothesis, ruff, uvicorn), `.venv/` создан, `source .venv/bin/activate.fish` работает в fish shell
