@@ -31,13 +31,13 @@
   - Acceptance: Все 8 файлов созданы в catalog/ и config/ с правильной структурой, YAML парсится без ошибок
   - Links: `git commit 2366113`
 
-- [ ] **Создать justfile с учетом fish shell**
+- [x] **Создать justfile с учетом fish shell**
   - Acceptance: `justfile` содержит команды `backend`, `frontend`, `dev`, `install`, `test`, `lint`, `migrate`, `generate-api`, `clean`, с `source .venv/bin/activate.fish`
-  - Links: `justfile` created
+  - Links: `justfile` created (задача #2)
 
-- [ ] **Создать Makefile с учетом fish shell**
+- [x] **Создать Makefile с учетом fish shell**
   - Acceptance: `Makefile` содержит аналогичные команды `backend`, `frontend`, `dev`, `install`, `test`, `lint`, `migrate`, `generate-api`, `clean`
-  - Links: `Makefile` created
+  - Links: `Makefile` created (задача #2)
 
 - [ ] **Создать фронтенд-проект (Vite + React + TypeScript)**
   - Acceptance: `frontend/package.json`, `vite.config.ts`, `tsconfig.json`, `src/main.tsx`, `src/App.tsx`, `src/app/providers.tsx`, `src/app/routes.tsx`, `src/shared/api/client.ts` (базовый), `src/shared/api/generated/` (пустая папка для типов)
