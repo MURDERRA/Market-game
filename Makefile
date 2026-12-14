@@ -3,13 +3,13 @@ SHELL := fish
 .PHONY: backend frontend dev install test lint migrate generate-api clean
 
 backend:
-	source .venv/bin/activate.fish && uvicorn backend.app.main:app --reload --app-dir .
+	source .venv/bin/activate.fish && uvicorn app.main:app --reload --app-dir backend
 
 frontend:
 	cd frontend && npm run dev
 
 dev:
-	source .venv/bin/activate.fish && uvicorn backend.app.main:app --reload --app-dir & \
+	source .venv/bin/activate.fish && uvicorn app.main:app --reload --app-dir backend & \
 	cd frontend && npm run dev
 
 install:

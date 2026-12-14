@@ -228,4 +228,4 @@ __marimo__/
 AGENTS.local.md
 .opencode
 basemind*
-.venv/
+.venv/package-lock.json
