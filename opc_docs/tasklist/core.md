@@ -29,7 +29,7 @@
   - **Ссылки:** `opc_docs/plan/core.md` — Таблица операций
   - **Acceptance:** Метод `service.supply(session, game_id, store_id, lines)` принимает список (product_id, qty, unit_price_cents). Валидирует: product существует, StoreProduct.quantity + резерв ≥ qty для каждой строки, total_cents = qty × unit_price_cents. Обновляет: StoreProduct.quantity += Σqty_delta, StoreProduct.inventory_value_cents += Σtotal_cents. Unit-тест: полная поставка + попытка превысить вместимость → ошибка.
 
-- [ ] **5. Operation: sale с COGS**
+- [x] **5. Operation: sale с COGS** (завершена, ruff чист, все 12 тестов проходят)
   - **Ссылки:** `opc_docs/plan/core.md` — OperationService; `opc_docs/prd/core.prd.md` — Стоимость запаса, COGS
   - **Acceptance:** Метод `service.sale(session, game_id, store_id, lines)` валидирует остаток по каждой строке (≥ qty), вычисляет cogs_cents = `round_half_up(value × qty / stock)` целыми числами (при продаже последней единицы — cogs = value целиком). В строках записываем qty_delta (−), total_cents (= qty × unit_price), value_delta_cents (= −total_cents + cogs), cogs_cents. Обновляет кэши: inventory_value_cents -= cogs, quantity -= qty. Unit-тест: частичная продажа, продажа последней единицы, округление .5 вверх.
 

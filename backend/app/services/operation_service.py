@@ -29,6 +29,7 @@ from app.domain.errors import (
     DuplicateLineError,
     GameNotFoundError,
     InsufficientOwnerBalanceError,
+    InsufficientStockError,
     InsufficientStoreCashError,
     InvalidAmountError,
     ProductNotFoundError,
@@ -329,7 +330,7 @@ class OperationService:
                         details={'product_id': product_id, 'game_id': game_id},
                     )
 
-                # Загружаем или создаём StoreProduct (для SUPPLY создаём с нулями)
+                # Загружаем StoreProduct (для SALE/TRANSFER источник — ошибка если нет)
                 sp = await session.execute(
                     select(StoreProduct).where(
                         StoreProduct.store_id == store_id,
@@ -338,22 +339,34 @@ class OperationService:
                 )
                 sp_obj = sp.scalar_one_or_none()
                 if sp_obj is None:
-                    # Для SUPPLY создаём новую запись с нулями
-                    sp_obj = StoreProduct(
-                        store_id=store_id,
-                        product_id=product_id,
-                        quantity=0,
-                        inventory_value_cents=0,
-                    )
-                    session.add(sp_obj)
-                    await session.flush()  # получаем id
+                    if op_type == OperationType.SUPPLY:
+                        # Для SUPPLY создаём новую запись с нулями
+                        sp_obj = StoreProduct(
+                            store_id=store_id,
+                            product_id=product_id,
+                            quantity=0,
+                            inventory_value_cents=0,
+                        )
+                        session.add(sp_obj)
+                        await session.flush()  # получаем id
+                    else:
+                        raise StoreProductNotFoundError(store_id, product_id)
 
                 store_products[product_id] = sp_obj
                 total_cents_by_product[product_id] = total_cents
 
+                # Для SALE: валидируем остаток (нельзя продать больше, чем есть)
+                if op_type == OperationType.SALE:
+                    if sp_obj.quantity < qty:
+                        raise InsufficientStockError(store_id, product_id, qty, sp_obj.quantity)
+
             # Для SUPPLY: cash_delta = -сумма всех total_cents
             if op_type == OperationType.SUPPLY:
                 store_cash_delta_cents = -sum(total_cents_by_product.values())
+
+            # Для SALE: cash_delta = +сумма всех total_cents (выручка)
+            if op_type == OperationType.SALE:
+                store_cash_delta_cents = sum(total_cents_by_product.values())
 
         store_cash_after_cents = (store.cash_cents if store else 0) + store_cash_delta_cents
         owner_cash_after_cents = owner.balance_cents + owner_delta_cents
@@ -436,6 +449,24 @@ class OperationService:
                     qty_delta = qty
                     value_delta_cents = total_cents
                     cogs_cents = 0
+
+                elif op_type == OperationType.SALE:
+                    # COGS: round_half_up(value × qty / stock); при продаже всей
+                    # партии — cogs = value целиком
+                    qty_before_sale = sp_obj.quantity
+                    value_before_sale = sp_obj.inventory_value_cents
+                    if qty_before_sale == qty:
+                        # Продажа всей партии: забираем всю стоимость запаса
+                        cogs_cents = value_before_sale
+                    else:
+                        # Средневзвешенная себестоимость: round_half_up(value × qty / stock)
+                        cogs_cents = self._round_half_up(
+                            Decimal(value_before_sale) * Decimal(qty) / Decimal(qty_before_sale)
+                        )
+                    sp_obj.quantity -= qty
+                    sp_obj.inventory_value_cents -= cogs_cents
+                    qty_delta = -qty
+                    value_delta_cents = -cogs_cents
 
                 qty_after = sp_obj.quantity
                 inventory_value_after_cents = sp_obj.inventory_value_cents

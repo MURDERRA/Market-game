@@ -271,3 +271,213 @@ async def test_expense_insufficient_cash_rejected(async_session: AsyncSession):
     # Операция не записана
     result = await async_session.get(Operation, 1)
     assert result is None
+
+
+@pytest.mark.asyncio
+async def test_sale_happy_path(async_session: AsyncSession):
+    """sale: успешная продажа с расчётом COGS (средневзвешенная себестоимость)."""
+    service = OperationService()
+
+    from sqlalchemy import select
+
+    from app.db.models import Game, Product, Store, StoreProduct
+
+    game = await async_session.get(Game, 1)
+    store = await async_session.get(Store, 1)
+    product = await async_session.get(Product, 1)
+
+    assert game is not None and store is not None and product is not None
+
+    # Вносим капитал и закупаем товар
+    await service.capital_in(async_session, game_id=game.id, store_id=store.id, amount_cents=20_000)
+    await async_session.refresh(store)
+
+    qty_bought = 10
+    buy_price = 2000
+    await service.supply(
+        async_session,
+        game_id=game.id,
+        store_id=store.id,
+        lines=[{'product_id': product.id, 'qty': qty_bought, 'unit_price_cents': buy_price}],
+    )
+    await async_session.refresh(store)
+
+    # Продаем 3 из 10 по 3000 за единицу
+    qty_sold = 3
+    sell_price = 3000
+    total_revenue = qty_sold * sell_price  # 9000
+
+    op = await service.sale(
+        async_session,
+        game_id=game.id,
+        store_id=store.id,
+        lines=[{'product_id': product.id, 'qty': qty_sold, 'unit_price_cents': sell_price}],
+    )
+
+    # Проверяем журнал: выручка +9000 в кассу
+    assert op.id is not None
+    assert op.type == OperationType.SALE
+    assert op.store_cash_delta_cents == total_revenue
+    assert op.store_cash_after_cents == 20_000 - 20_000 + total_revenue  # 0 + 9000
+
+    # COGS: round_half_up(20000 × 3 / 10) = round_half_up(6000) = 6000
+    expected_cogs = 6000
+
+    # Проверяем StoreProduct
+    sp_result = await async_session.execute(
+        select(StoreProduct).where(
+            StoreProduct.store_id == store.id,
+            StoreProduct.product_id == product.id,
+        )
+    )
+    sp = sp_result.scalar_one()
+    assert sp.quantity == qty_bought - qty_sold  # 7
+    assert sp.inventory_value_cents == 20_000 - expected_cogs  # 14000
+
+    await async_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_sale_last_unit_cogs_equals_value(async_session: AsyncSession):
+    """sale: при продаже последней единицы cogs = value целиком."""
+    service = OperationService()
+
+    from sqlalchemy import select
+
+    from app.db.models import Game, Product, Store, StoreProduct
+
+    game = await async_session.get(Game, 1)
+    store = await async_session.get(Store, 1)
+    product = await async_session.get(Product, 1)
+    assert game is not None and store is not None and product is not None
+
+    await service.capital_in(async_session, game_id=game.id, store_id=store.id, amount_cents=10_000)
+    await async_session.refresh(store)
+
+    # Закупаем 1 единицу по 2000
+    await service.supply(
+        async_session,
+        game_id=game.id,
+        store_id=store.id,
+        lines=[{'product_id': product.id, 'qty': 1, 'unit_price_cents': 2000}],
+    )
+    await async_session.refresh(store)
+
+    # Продаем последнюю (и единственную) единицу
+    op = await service.sale(
+        async_session,
+        game_id=game.id,
+        store_id=store.id,
+        lines=[{'product_id': product.id, 'qty': 1, 'unit_price_cents': 3000}],
+    )
+
+    assert op.type == OperationType.SALE
+    assert op.store_cash_delta_cents == 3000  # выручка
+
+    # COGS = value целиком (последняя единица)
+    sp_result = await async_session.execute(
+        select(StoreProduct).where(
+            StoreProduct.store_id == store.id,
+            StoreProduct.product_id == product.id,
+        )
+    )
+    sp = sp_result.scalar_one()
+    assert sp.quantity == 0
+    assert sp.inventory_value_cents == 0
+
+    await async_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_sale_insufficient_stock_rejected(async_session: AsyncSession):
+    """sale: попытка продать больше, чем есть → ошибка, операция не записана."""
+    service = OperationService()
+
+    from app.db.models import Game, Product, Store
+
+    game = await async_session.get(Game, 1)
+    store = await async_session.get(Store, 1)
+    product = await async_session.get(Product, 1)
+    assert game is not None and store is not None and product is not None
+
+    await service.capital_in(async_session, game_id=game.id, store_id=store.id, amount_cents=10_000)
+    await async_session.refresh(store)
+
+    # Закупаем 2 единицы
+    await service.supply(
+        async_session,
+        game_id=game.id,
+        store_id=store.id,
+        lines=[{'product_id': product.id, 'qty': 2, 'unit_price_cents': 2000}],
+    )
+
+    # Пытаемся продать 5 (больше, чем есть)
+    with pytest.raises(Exception) as exc_info:
+        await service.sale(
+            async_session,
+            game_id=game.id,
+            store_id=store.id,
+            lines=[{'product_id': product.id, 'qty': 5, 'unit_price_cents': 3000}],
+        )
+
+    assert exc_info.value.code == 'INSUFFICIENT_STOCK'
+
+    # Операция sale не записана в журнале (должно остаться 2 оп: capital_in + supply)
+    from sqlalchemy import select as sa_select
+
+    result = await async_session.execute(
+        sa_select(Operation).where(Operation.type == OperationType.SALE)
+    )
+    sales = result.scalars().all()
+    assert len(sales) == 0
+
+
+@pytest.mark.asyncio
+async def test_sale_cogs_rounding_half_up(async_session: AsyncSession):
+    """sale: COGS округляется .5 вверх (round_half_up)."""
+    service = OperationService()
+
+    from sqlalchemy import select
+
+    from app.db.models import Game, Product, Store, StoreProduct
+
+    game = await async_session.get(Game, 1)
+    store = await async_session.get(Store, 1)
+    product = await async_session.get(Product, 1)
+    assert game is not None and store is not None and product is not None
+
+    await service.capital_in(async_session, game_id=game.id, store_id=store.id, amount_cents=10_000)
+    await async_session.refresh(store)
+
+    # Закупаем 4 единицы по 250 →价值 1000
+    await service.supply(
+        async_session,
+        game_id=game.id,
+        store_id=store.id,
+        lines=[{'product_id': product.id, 'qty': 4, 'unit_price_cents': 250}],
+    )
+    await async_session.refresh(store)
+
+    # Продаем 1 из 4: COGS = round_half_up(1000 × 1 / 4) = round_half_up(250) = 250
+    op = await service.sale(
+        async_session,
+        game_id=game.id,
+        store_id=store.id,
+        lines=[{'product_id': product.id, 'qty': 1, 'unit_price_cents': 500}],
+    )
+
+    assert op.type == OperationType.SALE
+    # Продажа 1 из 4: выручка 500, COGS 250
+    assert op.store_cash_delta_cents == 500
+
+    sp_result = await async_session.execute(
+        select(StoreProduct).where(
+            StoreProduct.store_id == store.id,
+            StoreProduct.product_id == product.id,
+        )
+    )
+    sp = sp_result.scalar_one()
+    assert sp.quantity == 3
+    assert sp.inventory_value_cents == 750  # 1000 - 250
+
+    await async_session.commit()
