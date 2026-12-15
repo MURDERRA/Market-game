@@ -37,7 +37,7 @@
   - **Ссылки:** `opc_docs/plan/core.md` — Таблица операций
   - **Acceptance:** Метод `service.expense(session, game_id, store_id, amount, allow_overdraft=False)` списывает amount из store.cash_cents. При allow_overdraft=False: доменная ошибка если cash < amount. При allow_overdraft=True: списывает что может, дельта отражает реальное изменение. В награмине нет строк (OperationLine). Unit-тест: хватает средств + не хватает при False.
 
-- [ ] **7. Operation: withdrawal с owner_delta**
+- [x] **7. Operation: withdrawal с owner_delta** (завершена, ruff чист, все 14 тестов проходят)
   - **Ссылки:** `opc_docs/plan/core.md` — Таблица операций
   - **Acceptance:** Метод `service.withdrawal(session, game_id, store_id, amount)` списывает amount из store.cash_cents и прибавляет amount к owner.balance_cents (paired delta). Валидирует: store.cash_cents ≥ amount. Unit-тест: успешный вывод + попытка при недостатке cash → ошибка.
 

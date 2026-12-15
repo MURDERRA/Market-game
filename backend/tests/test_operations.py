@@ -481,3 +481,81 @@ async def test_sale_cogs_rounding_half_up(async_session: AsyncSession):
     assert sp.inventory_value_cents == 750  # 1000 - 250
 
     await async_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_withdrawal_happy_path(async_session: AsyncSession):
+    """withdrawal: успешный вывод денег из кассы на личный счёт (paired delta)."""
+    service = OperationService()
+
+    from app.db.models import Game, OwnerAccount, Store
+
+    game = await async_session.get(Game, 1)
+    store = await async_session.get(Store, 1)
+    owner = await async_session.get(OwnerAccount, 1)
+    assert game is not None and store is not None and owner is not None
+
+    # Вносим капитал, чтобы в кассе были средства
+    await service.capital_in(async_session, game_id=game.id, store_id=store.id, amount_cents=10_000)
+    await async_session.refresh(store)
+    initial_cash = store.cash_cents
+    assert initial_cash == 10_000
+    assert owner.balance_cents == 0
+
+    amount = 3_000  # 30.00
+
+    op = await service.withdrawal(
+        async_session,
+        game_id=game.id,
+        store_id=store.id,
+        amount_cents=amount,
+    )
+
+    # Проверяем журнал: касса -3000, владелец +3000 (paired delta)
+    assert op.id is not None
+    assert op.type == OperationType.WITHDRAWAL
+    assert op.store_cash_delta_cents == -amount
+    assert op.store_cash_after_cents == initial_cash - amount
+    assert op.owner_delta_cents == amount
+    assert op.owner_cash_after_cents == amount
+    assert op.day == 1
+
+    # Проверяем кэши: касса уменьшилась, личный счёт увеличился
+    await async_session.refresh(store)
+    assert store.cash_cents == initial_cash - amount
+    await async_session.refresh(owner)
+    assert owner.balance_cents == amount
+
+    await async_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_withdrawal_insufficient_cash_rejected(async_session: AsyncSession):
+    """withdrawal: нехватка денег в кассе → ошибка, операция не записана."""
+    service = OperationService()
+
+    from app.db.models import Game, Store
+
+    game = await async_session.get(Game, 1)
+    store = await async_session.get(Store, 1)
+    assert game is not None and store is not None
+
+    # Касса пуста (0 копеек), пытаемся вывести 1000
+    with pytest.raises(Exception) as exc_info:
+        await service.withdrawal(
+            async_session,
+            game_id=game.id,
+            store_id=store.id,
+            amount_cents=1000,
+        )
+
+    assert exc_info.value.code == 'INSUFFICIENT_STORE_CASH'
+
+    # Операция не записана в журнале
+    from sqlalchemy import select as sa_select
+
+    result = await async_session.execute(
+        sa_select(Operation).where(Operation.type == OperationType.WITHDRAWAL)
+    )
+    withdrawals = result.scalars().all()
+    assert len(withdrawals) == 0
