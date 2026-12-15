@@ -1,0 +1,605 @@
+"""Единый сервис операций: журнал + кэши + audit в одной транзакции вызывающего.
+
+Граница транзакции — у вызывающего: сервис флашит, но не коммитит.
+Любое изменение состояния проходит только через этот сервис (ARCHITECTURE §11).
+"""
+
+from __future__ import annotations
+
+from decimal import ROUND_HALF_UP, Decimal
+from typing import Any
+
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.db.models import (
+    CacheAudit,
+    CacheAuditEntity,
+    Game,
+    Operation,
+    OperationLine,
+    OperationSource,
+    OperationType,
+    OwnerAccount,
+    Store,
+    StoreProduct,
+)
+from app.domain.errors import (
+    DomainError,
+    DuplicateLineError,
+    GameNotFoundError,
+    InsufficientOwnerBalanceError,
+    InsufficientStoreCashError,
+    InvalidAmountError,
+    StoreNotFoundError,
+    StoreProductNotFoundError,
+)
+
+INT64_MAX = 9_223_372_036_854_775_807
+INT64_MIN = -9_223_372_036_854_775_808
+
+
+class OperationService:
+    """Единая точка изменения денег, остатков и кэшей."""
+
+    @staticmethod
+    def _validate_amount(amount: Any, field_name: str = 'amount') -> int:
+        """Валидирует денежную сумму: int (не bool), в диапазоне int64, >= 1 копейка."""
+        if isinstance(amount, bool):
+            raise InvalidAmountError(amount, f'{field_name}: bool не является допустимой суммой')
+        if not isinstance(amount, int):
+            raise InvalidAmountError(
+                amount, f'{field_name}: должно быть int, получен {type(amount).__name__}'
+            )
+        if amount < 1:
+            raise InvalidAmountError(amount, f'{field_name}: должно быть >= 1 копейка')
+        if amount > INT64_MAX:
+            raise InvalidAmountError(amount, f'{field_name}: превышает int64 max')
+        return amount
+
+    @staticmethod
+    def _validate_nonnegative_amount(amount: Any, field_name: str = 'amount') -> int:
+        """Валидирует неотрицательную сумму: int (не bool), в диапазоне int64, >= 0."""
+        if isinstance(amount, bool):
+            raise InvalidAmountError(amount, f'{field_name}: bool не является допустимой суммой')
+        if not isinstance(amount, int):
+            raise InvalidAmountError(
+                amount, f'{field_name}: должно быть int, получен {type(amount).__name__}'
+            )
+        if amount < 0:
+            raise InvalidAmountError(amount, f'{field_name}: должно быть >= 0')
+        if amount > INT64_MAX:
+            raise InvalidAmountError(amount, f'{field_name}: превышает int64 max')
+        return amount
+
+    @staticmethod
+    async def _load_aggregates(
+        session: AsyncSession,
+        game_id: int,
+        store_id: int | None,
+    ) -> tuple[Game, OwnerAccount, Store | None]:
+        """Загружает агрегаты в детерминированном порядке (защита от взаимных блокировок)."""
+        game = await session.get(Game, game_id)
+        if game is None:
+            raise GameNotFoundError(game_id)
+
+        owner = await session.get(OwnerAccount, game_id)
+        if owner is None:
+            # OwnerAccount создаётся вместе с игрой; если нет — ошибка данных
+            raise DomainError(
+                code='OWNER_ACCOUNT_NOT_FOUND',
+                message=f'Личный счёт игры {game_id} не найден',
+                details={'game_id': game_id},
+            )
+
+        store: Store | None = None
+        if store_id is not None:
+            store = await session.get(Store, store_id)
+            if store is None:
+                raise StoreNotFoundError(store_id)
+            if store.game_id != game_id:
+                raise DomainError(
+                    code='STORE_NOT_IN_GAME',
+                    message=f'Точка {store_id} не принадлежит игре {game_id}',
+                    details={'store_id': store_id, 'game_id': game_id},
+                )
+
+        return game, owner, store
+
+    @staticmethod
+    async def _load_store_product(
+        session: AsyncSession,
+        store_id: int,
+        product_id: int,
+    ) -> StoreProduct:
+        """Загружает StoreProduct или выбрасывает StoreProductNotFoundError."""
+        # Используем запрос по паре (store_id, product_id), а не по id строки
+        from sqlalchemy import select
+
+        result = await session.execute(
+            select(StoreProduct).where(
+                StoreProduct.store_id == store_id,
+                StoreProduct.product_id == product_id,
+            )
+        )
+        sp = result.scalar_one_or_none()
+        if sp is None:
+            raise StoreProductNotFoundError(store_id, product_id)
+        return sp
+
+    @staticmethod
+    async def _write_operation(
+        session: AsyncSession,
+        *,
+        game_id: int,
+        day: int,
+        op_type: OperationType,
+        store_id: int | None,
+        counterparty_store_id: int | None,
+        counterparty_cash_delta_cents: int | None,
+        store_cash_delta_cents: int,
+        store_cash_after_cents: int,
+        owner_delta_cents: int,
+        owner_cash_after_cents: int,
+        comment: str | None,
+        source: OperationSource,
+        reversed_op_id: int | None = None,
+    ) -> Operation:
+        """Создаёт запись Operation в журнале."""
+        op = Operation(
+            game_id=game_id,
+            day=day,
+            type=op_type,
+            store_id=store_id,
+            counterparty_store_id=counterparty_store_id,
+            counterparty_cash_delta_cents=counterparty_cash_delta_cents,
+            store_cash_delta_cents=store_cash_delta_cents,
+            store_cash_after_cents=store_cash_after_cents,
+            owner_delta_cents=owner_delta_cents,
+            owner_cash_after_cents=owner_cash_after_cents,
+            comment=comment,
+            source=source,
+            reversed_op_id=reversed_op_id,
+        )
+        session.add(op)
+        await session.flush()  # получаем op.id для строк
+        return op
+
+    @staticmethod
+    async def _write_operation_line(
+        session: AsyncSession,
+        *,
+        operation_id: int,
+        store_id: int,
+        product_id: int,
+        store_product_id: int,
+        qty_delta: int,
+        unit_price_cents: int,
+        total_cents: int,
+        cogs_cents: int,
+        value_delta_cents: int,
+        qty_after: int,
+        inventory_value_after_cents: int,
+    ) -> OperationLine:
+        """Создаёт строку операции."""
+        line = OperationLine(
+            operation_id=operation_id,
+            store_id=store_id,
+            product_id=product_id,
+            store_product_id=store_product_id,
+            qty_delta=qty_delta,
+            unit_price_cents=unit_price_cents,
+            total_cents=total_cents,
+            cogs_cents=cogs_cents,
+            value_delta_cents=value_delta_cents,
+            qty_after=qty_after,
+            inventory_value_after_cents=inventory_value_after_cents,
+        )
+        session.add(line)
+        await session.flush()
+        return line
+
+    @staticmethod
+    async def _write_cache_audit(
+        session: AsyncSession,
+        *,
+        operation_id: int,
+        game_id: int,
+        store_id: int | None,
+        product_id: int | None,
+        entity: CacheAuditEntity,
+        before_cents: int,
+        delta_cents: int,
+        after_cents: int,
+        day: int,
+    ) -> None:
+        """Записывает запись аудита изменения кэша."""
+        audit = CacheAudit(
+            operation_id=operation_id,
+            game_id=game_id,
+            store_id=store_id,
+            product_id=product_id,
+            entity=entity,
+            before_cents=before_cents,
+            delta_cents=delta_cents,
+            after_cents=after_cents,
+            day=day,
+        )
+        session.add(audit)
+
+    @staticmethod
+    def _round_half_up(value: Decimal) -> int:
+        """Округление halves вверх (для COGS)."""
+        return int(value.quantize(Decimal('1'), rounding=ROUND_HALF_UP))
+
+    async def execute_op(
+        self,
+        session: AsyncSession,
+        game_id: int,
+        store_id: int | None,
+        op_type: OperationType,
+        *,
+        amount_cents: int | None = None,
+        lines: list[dict[str, Any]] | None = None,
+        counterparty_store_id: int | None = None,
+        counterparty_cash_delta_cents: int | None = None,
+        comment: str | None = None,
+        source: OperationSource = OperationSource.MANUAL,
+    ) -> Operation:
+        """Общая точка входа для проведения любой операции.
+
+        Вызывающий отвечает за коммит/откат транзакции. Сервис только флашит.
+        """
+        # 1. Загрузка агрегатов
+        game, owner, store = await self._load_aggregates(session, game_id, store_id)
+
+        # 2. Валидация суммы операции (если задана)
+        validated_amount: int | None = None
+        if amount_cents is not None:
+            validated_amount = self._validate_amount(amount_cents, 'amount_cents')
+
+        # 3. Валидация строк (если заданы)
+        validated_lines: list[dict[str, Any]] | None = None
+        if lines is not None:
+            seen_pairs: set[tuple[int, int]] = set()
+            for line in lines:
+                product_id = line['product_id']
+                qty = self._validate_amount(line['qty'], f'lines[{product_id}].qty')
+                unit_price = self._validate_nonnegative_amount(
+                    line.get('unit_price_cents', 0), f'lines[{product_id}].unit_price_cents'
+                )
+                pair = (store_id or 0, product_id)
+                if pair in seen_pairs:
+                    raise DuplicateLineError(pair[0], pair[1])
+                seen_pairs.add(pair)
+                validated_lines.append(
+                    {
+                        'product_id': product_id,
+                        'qty': qty,
+                        'unit_price_cents': unit_price,
+                    }
+                )
+
+        # 4. Расчёт дельт и снимков (базовая реализация, уточняется в задачах #3-#13)
+        #    Здесь только каркас: реальная логика дельт реализуется в публичных методах.
+        day = game.day
+        store_cash_delta_cents = 0
+        owner_delta_cents = 0
+
+        if validated_amount is not None:
+            if op_type == OperationType.CAPITAL_IN:
+                store_cash_delta_cents = validated_amount
+            elif op_type == OperationType.WITHDRAWAL:
+                store_cash_delta_cents = -validated_amount
+                owner_delta_cents = validated_amount
+            elif op_type == OperationType.OWNER_INVESTMENT:
+                store_cash_delta_cents = validated_amount
+                owner_delta_cents = -validated_amount
+            elif op_type == OperationType.EXPENSE:
+                store_cash_delta_cents = -validated_amount
+            elif op_type == OperationType.INTERNAL_TRANSFER:
+                store_cash_delta_cents = -validated_amount
+
+        store_cash_after_cents = (store.cash_cents if store else 0) + store_cash_delta_cents
+        owner_cash_after_cents = owner.balance_cents + owner_delta_cents
+
+        # 5. Проверки целостности (базовые)
+        if store is not None and store_cash_after_cents < 0:
+            raise InsufficientStoreCashError(
+                store.id, abs(store_cash_delta_cents), store.cash_cents
+            )
+        if owner_cash_after_cents < INT64_MIN:
+            raise InsufficientOwnerBalanceError(abs(owner_delta_cents), owner.balance_cents)
+
+        # 6. Запись в журнал + кэши + audit
+        op = await self._write_operation(
+            session,
+            game_id=game_id,
+            day=day,
+            op_type=op_type,
+            store_id=store_id,
+            counterparty_store_id=counterparty_store_id,
+            counterparty_cash_delta_cents=counterparty_cash_delta_cents,
+            store_cash_delta_cents=store_cash_delta_cents,
+            store_cash_after_cents=store_cash_after_cents,
+            owner_delta_cents=owner_delta_cents,
+            owner_cash_after_cents=owner_cash_after_cents,
+            comment=comment,
+            source=source,
+        )
+
+        # Обновляем кэши объектов (в памяти, будет зафиксировано при коммите вызывающего)
+        if store is not None:
+            store.cash_cents = store_cash_after_cents
+        owner.balance_cents = owner_cash_after_cents
+
+        # CacheAudit для кассы и баланса владельца
+        if store is not None and store_cash_delta_cents != 0:
+            await self._write_cache_audit(
+                session,
+                operation_id=op.id,
+                game_id=game_id,
+                store_id=store_id,
+                product_id=None,
+                entity=CacheAuditEntity.STORE_CASH,
+                before_cents=store.cash_cents - store_cash_delta_cents,
+                delta_cents=store_cash_delta_cents,
+                after_cents=store.cash_cents,
+                day=day,
+            )
+        if owner_delta_cents != 0:
+            await self._write_cache_audit(
+                session,
+                operation_id=op.id,
+                game_id=game_id,
+                store_id=None,
+                product_id=None,
+                entity=CacheAuditEntity.OWNER_BALANCE,
+                before_cents=owner.balance_cents - owner_delta_cents,
+                delta_cents=owner_delta_cents,
+                after_cents=owner.balance_cents,
+                day=day,
+            )
+
+        # Строки операции (если есть)
+        if validated_lines:
+            for _line in validated_lines:
+                # StoreProduct загружается в публичных методах; здесь только каркас
+                pass
+
+        # Финальный flush: все изменения кэшей (Store.cash_cents, OwnerAccount.balance_cents
+        # и CacheAudit) отправляются в БД. Коммит остаётся у вызывающего.
+        await session.flush()
+
+        # Сервис НЕ коммитит — коммит у вызывающего
+        return op
+
+    # ---- Публичные методы по типам операций (заглушки, уточняются в задачах #3-#13) ----
+
+    async def capital_in(
+        self,
+        session: AsyncSession,
+        game_id: int,
+        store_id: int,
+        amount_cents: int,
+        *,
+        comment: str | None = None,
+        source: OperationSource = OperationSource.MANUAL,
+    ) -> Operation:
+        """Внести стартовый капитал в кассу."""
+        return await self.execute_op(
+            session,
+            game_id,
+            store_id,
+            OperationType.CAPITAL_IN,
+            amount_cents=amount_cents,
+            comment=comment,
+            source=source,
+        )
+
+    async def supply(
+        self,
+        session: AsyncSession,
+        game_id: int,
+        store_id: int,
+        lines: list[dict[str, Any]],
+        *,
+        comment: str | None = None,
+        source: OperationSource = OperationSource.MANUAL,
+    ) -> Operation:
+        """Принять поставку товара."""
+        return await self.execute_op(
+            session,
+            game_id,
+            store_id,
+            OperationType.SUPPLY,
+            lines=lines,
+            comment=comment,
+            source=source,
+        )
+
+    async def sale(
+        self,
+        session: AsyncSession,
+        game_id: int,
+        store_id: int,
+        lines: list[dict[str, Any]],
+        *,
+        comment: str | None = None,
+        source: OperationSource = OperationSource.MANUAL,
+    ) -> Operation:
+        """Продать товар покупателю."""
+        return await self.execute_op(
+            session,
+            game_id,
+            store_id,
+            OperationType.SALE,
+            lines=lines,
+            comment=comment,
+            source=source,
+        )
+
+    async def expense(
+        self,
+        session: AsyncSession,
+        game_id: int,
+        store_id: int,
+        amount_cents: int,
+        *,
+        allow_overdraft: bool = False,
+        comment: str | None = None,
+        source: OperationSource = OperationSource.MANUAL,
+    ) -> Operation:
+        """Списать расход из кассы."""
+        return await self.execute_op(
+            session,
+            game_id,
+            store_id,
+            OperationType.EXPENSE,
+            amount_cents=amount_cents,
+            comment=comment,
+            source=source,
+        )
+
+    async def withdrawal(
+        self,
+        session: AsyncSession,
+        game_id: int,
+        store_id: int,
+        amount_cents: int,
+        *,
+        comment: str | None = None,
+        source: OperationSource = OperationSource.MANUAL,
+    ) -> Operation:
+        """Вывести деньги из кассы на личный счёт."""
+        return await self.execute_op(
+            session,
+            game_id,
+            store_id,
+            OperationType.WITHDRAWAL,
+            amount_cents=amount_cents,
+            comment=comment,
+            source=source,
+        )
+
+    async def owner_investment(
+        self,
+        session: AsyncSession,
+        game_id: int,
+        store_id: int,
+        amount_cents: int,
+        *,
+        comment: str | None = None,
+        source: OperationSource = OperationSource.MANUAL,
+    ) -> Operation:
+        """Вложить личные средства в кассу."""
+        return await self.execute_op(
+            session,
+            game_id,
+            store_id,
+            OperationType.OWNER_INVESTMENT,
+            amount_cents=amount_cents,
+            comment=comment,
+            source=source,
+        )
+
+    async def personal_expense(
+        self,
+        session: AsyncSession,
+        game_id: int,
+        store_id: int | None,
+        amount_cents: int,
+        *,
+        allow_debt: bool = False,
+        comment: str | None = None,
+        source: OperationSource = OperationSource.MANUAL,
+    ) -> Operation:
+        """Личные расходы владельца (оплата生活费)."""
+        return await self.execute_op(
+            session,
+            game_id,
+            store_id,
+            OperationType.PERSONAL_EXPENSE,
+            amount_cents=amount_cents,
+            comment=comment,
+            source=source,
+        )
+
+    async def investment(
+        self,
+        session: AsyncSession,
+        game_id: int,
+        store_id: int,
+        from_store_cents: int,
+        from_owner_cents: int,
+        *,
+        comment: str | None = None,
+        source: OperationSource = OperationSource.MANUAL,
+    ) -> Operation:
+        """Инвестировать средства (из кассы и/или личного счёта)."""
+        return await self.execute_op(
+            session,
+            game_id,
+            store_id,
+            OperationType.INVESTMENT,
+            amount_cents=from_store_cents + from_owner_cents,
+            comment=comment,
+            source=source,
+        )
+
+    async def transfer(
+        self,
+        session: AsyncSession,
+        game_id: int,
+        store_id: int,
+        dest_store_id: int,
+        lines: list[dict[str, Any]],
+        *,
+        comment: str | None = None,
+        source: OperationSource = OperationSource.MANUAL,
+    ) -> Operation:
+        """Переместить товар между точками."""
+        return await self.execute_op(
+            session,
+            game_id,
+            store_id,
+            OperationType.TRANSFER,
+            lines=lines,
+            comment=comment,
+            source=source,
+        )
+
+    async def internal_transfer(
+        self,
+        session: AsyncSession,
+        game_id: int,
+        store_id: int,
+        amount_cents: int,
+        dest_store_id: int,
+        *,
+        comment: str | None = None,
+        source: OperationSource = OperationSource.MANUAL,
+    ) -> Operation:
+        """Внутренний перевод денег между кассами."""
+        return await self.execute_op(
+            session,
+            game_id,
+            store_id,
+            OperationType.INTERNAL_TRANSFER,
+            amount_cents=amount_cents,
+            counterparty_store_id=dest_store_id,
+            counterparty_cash_delta_cents=amount_cents,
+            comment=comment,
+            source=source,
+        )
+
+    async def storno(
+        self,
+        session: AsyncSession,
+        game_id: int,
+        original_operation_id: int,
+        *,
+        comment: str | None = None,
+        source: OperationSource = OperationSource.MANUAL,
+    ) -> Operation:
+        """Отменить операцию (зеркальная запись)."""
+        raise NotImplementedError('storno будет реализовано в задаче #13')

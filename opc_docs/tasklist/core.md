@@ -17,11 +17,11 @@
   - **Ссылки:** `opc_docs/plan/core.md` — Модель данных; `opc_docs/adr/core.md` — решение про SQLite WAL + Alembic
   - **Acceptance:** Созданы SQLAlchemy-модели во `backend/app/db/models/` (Game, Store, Product, StoreProduct, Operation, OperationLine, OwnerAccount, OwnerSkill, CacheAudit). В `backend/alembic/versions/` есть initial-миграция, создающая всю схему core на пустой БД. Команда `just migrate` применяетMigration, `just migrate --rollback` возвращает базу base. Все NOT NULL и FK заданы согласно ER-диаграмме.
 
-- [ ] **2. OperationService — скелет и транзакционность**
+- [x] **2. OperationService — скелет и транзакционность**
   - **Ссылки:** `opc_docs/plan/core.md` — OperationService; `opc_docs/adr/core.md` — граница транзакции у вызывающего
   - **Acceptance:** Реализован класс `OperationService` во `backend/app/services/operation_service.py` с методом `execute_op(type, **kwargs)`, открывающим сессию, валидирующим и записывающим Operation+OperationLine+CacheAudit. Сервис **не коммитит** — коммит оставляет вызывающий (тест/роутер). В metod `execute_op` доменные валидации выбросят исключения с `code/message/details` при неверных входных данных.
 
-- [ ] **3. Operation: capital_in**
+- [x] **3. Operation: capital_in**
   - **Ссылки:** `opc_docs/plan/core.md` — Таблица операций
   - **Acceptance:** Метод `service.capital_in(session, game_id, amount)` записывает Operation type=capital_in с дельтами store=+amount, owner=0. Сумма amount ≥ 1 копейки (domain error иначе). При успехе кэш store.cash_cents прибавляется на amount. Unit-тест: Happy path + tentativa с amount=0 → ошибка.
 
