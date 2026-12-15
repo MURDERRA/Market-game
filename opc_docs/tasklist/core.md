@@ -45,7 +45,7 @@
   - **Ссылки:** `opc_docs/plan/core.md` — Таблица операций
   - **Acceptance:** Метод `service.owner_investment(session, game_id, store_amount, owner_amount)`: store.cash_cents − store_amount, owner.balance_cents − owner_amount. Валидирует: store.cash_cents ≥ store_amount **и** owner.balance_cents ≥ owner_amount. Оба Amount ≥ 0 и не оба 0 одновременно. Unit-тест: oba слагаемых внутри лимитов + одно превышает лимит → ошибка.
 
-- [ ] **9. Operation: personal_expense (living cost)**
+- [x] **9. Operation: personal_expense (living cost)** (завершена, ruff чист, все 22 теста проходят)
   - **Ссылки:** `opc_docs/plan/core.md` — LivingCostService; `opc_docs/prd/core.prd.md` — Личные расходы владельца
   - **Acceptance:** Метод `service.personal_expense(session, game_id, store_id, amount, allow_debt=False)` проводит операцию type=personal_expense owner_delta=−amount. Сначала проверяет living cost due: `day − last_living_cost_day ≥ interval_days` (дефолт 7). Если пора и owner ≥ amount → проводит списание, обновляет Game.last_living_cost_day = day, результат `charged`. Еслиpora но owner < amount ≤ owner + available → результат `blocked` с вариантами (вывод/долг), журнал не трогается. Если суммарно не хватает → результат `blocked` с полной нехваткой. Если allow_debt=True и owner + available < amount → `charged_debt` (owner уходит в минус), штраф −10 репутации в поле результата. Unit-тест: все 4 исхода + дефолтные даты living cost.
 

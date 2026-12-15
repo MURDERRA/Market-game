@@ -7,7 +7,7 @@
 from __future__ import annotations
 
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Any
+from typing import Any, NamedTuple
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -39,6 +39,16 @@ from app.domain.errors import (
 
 INT64_MAX = 9_223_372_036_854_775_807
 INT64_MIN = -9_223_372_036_854_775_808
+
+
+class PersonalExpenseResult(NamedTuple):
+    """Результат проведения personal_expense (living cost или явный вызов)."""
+
+    status: str  # 'not_due' | 'charged' | 'blocked' | 'charged_debt'
+    shortage_owner_cents: int = 0
+    shortage_total_cents: int = 0
+    options: tuple[str, ...] = ()
+    operation: Operation | None = None
 
 
 class OperationService:
@@ -325,6 +335,8 @@ class OperationService:
                     store_cash_delta_cents = -validated_amount
             elif op_type == OperationType.INTERNAL_TRANSFER:
                 store_cash_delta_cents = -validated_amount
+            elif op_type == OperationType.PERSONAL_EXPENSE:
+                owner_delta_cents = -validated_amount
 
         # Валидация OWNER_INVESTMENT: не оба 0, баланс владельца достаточен
         if op_type == OperationType.OWNER_INVESTMENT:
@@ -700,16 +712,102 @@ class OperationService:
         allow_debt: bool = False,
         comment: str | None = None,
         source: OperationSource = OperationSource.MANUAL,
-    ) -> Operation:
-        """Личные расходы владельца (оплата生活费)."""
-        return await self.execute_op(
-            session,
-            game_id,
-            store_id,
-            OperationType.PERSONAL_EXPENSE,
-            amount_cents=amount_cents,
-            comment=comment,
-            source=source,
+    ) -> PersonalExpenseResult:
+        """Личные расходы владельца (оплата生活费).
+
+        Проверяет due-расчёт living cost:
+        - не пора платить → not_due (журнал не трогается)
+        - пора и владелец может оплатить → conducting personal_expense,
+          сдвигает last_living_cost_day → charged
+        - пора, владелец не может, но суммарно (владелец + кассы) хватает → blocked с вариантами
+        - пора, суммарно не хватает, allow_debt=True → charged_debt (владелец в минус)
+        - пора, суммарно не хватает, allow_debt=False → blocked с полной нехваткой
+        """
+        # 1. Загружаем агрегаты
+        game, owner, store = await self._load_aggregates(session, game_id, store_id)
+
+        # 2. Due-расчёт living cost
+        last_day = game.last_living_cost_day or 0
+        interval = game.living_cost_interval_days
+        is_due = (game.day - last_day) >= interval
+
+        if not is_due:
+            return PersonalExpenseResult(
+                status='not_due',
+                shortage_owner_cents=0,
+                shortage_total_cents=0,
+                options=(),
+                operation=None,
+            )
+
+        # 3. Проверяем доступность средств
+        validated_amount = self._validate_amount(amount_cents, 'amount_cents')
+
+        owner_balance = owner.balance_cents
+        store_cash = store.cash_cents if store else 0
+        available_total = owner_balance + store_cash
+
+        if owner_balance >= validated_amount:
+            # Можем оплатить только с личного счёта
+            op = await self.execute_op(
+                session,
+                game_id,
+                store_id,
+                OperationType.PERSONAL_EXPENSE,
+                amount_cents=validated_amount,
+                comment=comment,
+                source=source,
+            )
+            game.last_living_cost_day = game.day
+            return PersonalExpenseResult(
+                status='charged',
+                shortage_owner_cents=0,
+                shortage_total_cents=0,
+                options=(),
+                operation=op,
+            )
+
+        if available_total >= validated_amount:
+            # Владелец не может, но суммарно хватает → blocked с вариантами
+            shortage_owner = validated_amount - owner_balance
+            return PersonalExpenseResult(
+                status='blocked',
+                shortage_owner_cents=shortage_owner,
+                shortage_total_cents=0,
+                options=('withdraw_from_store', 'take_debt'),
+                operation=None,
+            )
+
+        # Суммарно не хватает
+        shortage_owner = validated_amount - owner_balance
+        shortage_total = validated_amount - available_total
+
+        if allow_debt:
+            # Долговое списание (владелец уходит в минус)
+            op = await self.execute_op(
+                session,
+                game_id,
+                store_id,
+                OperationType.PERSONAL_EXPENSE,
+                amount_cents=validated_amount,
+                comment=comment,
+                source=source,
+            )
+            game.last_living_cost_day = game.day
+            return PersonalExpenseResult(
+                status='charged_debt',
+                shortage_owner_cents=shortage_owner,
+                shortage_total_cents=shortage_total,
+                options=(),
+                operation=op,
+            )
+
+        return PersonalExpenseResult(
+            status='blocked',
+            shortage_owner_cents=shortage_owner,
+            shortage_total_cents=shortage_total,
+            options=(),
+            operation=None,
         )
 
     async def investment(

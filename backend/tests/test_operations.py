@@ -395,6 +395,193 @@ async def test_owner_investment_both_zero_rejected(async_session: AsyncSession):
 
 
 @pytest.mark.asyncio
+async def test_personal_expense_not_due(async_session: AsyncSession):
+    """personal_expense: не время платить (день 1, интервал 7) → not_due."""
+    service = OperationService()
+
+    from app.db.models import Game, OwnerAccount, Store
+
+    game = await async_session.get(Game, 1)
+    store = await async_session.get(Store, 1)
+    owner = await async_session.get(OwnerAccount, 1)
+    assert game is not None and store is not None and owner is not None
+
+    # День 1, last_living_cost_day = None (0), интервал 7 → не gotta платить
+    assert game.day == 1
+    assert game.last_living_cost_day is None
+
+    result = await service.personal_expense(
+        async_session, game_id=game.id, store_id=store.id, amount_cents=5000
+    )
+
+    assert result.status == 'not_due'
+    assert result.operation is None
+    assert result.shortage_owner_cents == 0
+
+    # Журнал не должен содержать personal_expense
+    from sqlalchemy import select as sa_select
+
+    op_result = await async_session.execute(
+        sa_select(Operation).where(Operation.type == 'personal_expense')
+    )
+    ops = op_result.scalars().all()
+    assert len(ops) == 0
+
+
+@pytest.mark.asyncio
+async def test_personal_expense_charged(async_session: AsyncSession):
+    """personal_expense: пора платить, владелец может оплатить → charged, last_day сдвигается."""
+    service = OperationService()
+
+    from app.db.models import Game, OwnerAccount, Store
+
+    game = await async_session.get(Game, 1)
+    store = await async_session.get(Store, 1)
+    owner = await async_session.get(OwnerAccount, 1)
+    assert game is not None and store is not None and owner is not None
+
+    # Устанавливаем день 7, last_living_cost_day = None → gotta платить
+    game.day = 7
+    game.last_living_cost_day = None
+    await async_session.commit()
+
+    # Дадим владельцу баланс
+    await service.capital_in(async_session, game_id=game.id, store_id=store.id, amount_cents=10_000)
+    await service.withdrawal(async_session, game_id=game.id, store_id=store.id, amount_cents=6_000)
+    await async_session.refresh(owner)
+    assert owner.balance_cents == 6_000
+
+    result = await service.personal_expense(
+        async_session, game_id=game.id, store_id=store.id, amount_cents=5000
+    )
+
+    assert result.status == 'charged'
+    assert result.operation is not None
+    assert result.operation.type == OperationType.PERSONAL_EXPENSE
+    assert result.operation.owner_delta_cents == -5000
+    assert result.operation.owner_cash_after_cents == 1000  # 6000 - 5000
+
+    # last_living_cost_day должен сдвинуться на день 7
+    await async_session.commit()
+    await async_session.refresh(game)
+    assert game.last_living_cost_day == 7
+
+
+@pytest.mark.asyncio
+async def test_personal_expense_blocked_owner_insufficient(async_session: AsyncSession):
+    """personal_expense: пора платить, владелец не может, но суммарно хватает → blocked."""
+    service = OperationService()
+
+    from app.db.models import Game, OwnerAccount, Store
+
+    game = await async_session.get(Game, 1)
+    store = await async_session.get(Store, 1)
+    owner = await async_session.get(OwnerAccount, 1)
+    assert game is not None and store is not None and owner is not None
+
+    game.day = 7
+    game.last_living_cost_day = None
+    await async_session.commit()
+
+    # Владелец имеет 0, касса имеет 1000, нужно 500 → суммарно хватает, но владелец не может
+    await service.capital_in(async_session, game_id=game.id, store_id=store.id, amount_cents=1000)
+    await async_session.refresh(store)
+    assert store.cash_cents == 1000
+    assert owner.balance_cents == 0
+
+    result = await service.personal_expense(
+        async_session, game_id=game.id, store_id=store.id, amount_cents=500
+    )
+
+    assert result.status == 'blocked'
+    assert result.shortage_owner_cents == 500  # 500 - 0
+    assert result.shortage_total_cents == 0  # 0 + 1000 >= 500
+    assert 'withdraw_from_store' in result.options
+    assert 'take_debt' in result.options
+    assert result.operation is None
+
+    # Журнал не должен содержать personal_expense
+    from sqlalchemy import select as sa_select
+
+    op_result = await async_session.execute(
+        sa_select(Operation).where(Operation.type == 'personal_expense')
+    )
+    ops = op_result.scalars().all()
+    assert len(ops) == 0
+
+
+@pytest.mark.asyncio
+async def test_personal_expense_blocked_total_insufficient(async_session: AsyncSession):
+    """personal_expense: пора платить, суммарно не хватает, allow_debt=False → blocked."""
+    service = OperationService()
+
+    from app.db.models import Game, OwnerAccount, Store
+
+    game = await async_session.get(Game, 1)
+    store = await async_session.get(Store, 1)
+    owner = await async_session.get(OwnerAccount, 1)
+    assert game is not None and store is not None and owner is not None
+
+    game.day = 7
+    game.last_living_cost_day = None
+    await async_session.commit()
+
+    # Владелец 0, касса 100, нужно 1000 → суммарно не хватает
+    await service.capital_in(async_session, game_id=game.id, store_id=store.id, amount_cents=100)
+    await async_session.refresh(store)
+    assert store.cash_cents == 100
+    assert owner.balance_cents == 0
+
+    result = await service.personal_expense(
+        async_session, game_id=game.id, store_id=store.id, amount_cents=1000, allow_debt=False
+    )
+
+    assert result.status == 'blocked'
+    assert result.shortage_owner_cents == 1000  # 1000 - 0
+    assert result.shortage_total_cents == 900  # 1000 - (0 + 100)
+    assert result.options == ()
+    assert result.operation is None
+
+
+@pytest.mark.asyncio
+async def test_personal_expense_charged_debt(async_session: AsyncSession):
+    """personal_expense: пора платить, суммарно не хватает, allow_debt=True → charged_debt."""
+    service = OperationService()
+
+    from app.db.models import Game, OwnerAccount, Store
+
+    game = await async_session.get(Game, 1)
+    store = await async_session.get(Store, 1)
+    owner = await async_session.get(OwnerAccount, 1)
+    assert game is not None and store is not None and owner is not None
+
+    game.day = 7
+    game.last_living_cost_day = None
+    await async_session.commit()
+
+    # Владелец 0, касса 100, нужно 1000, allow_debt=True → charged_debt
+    await service.capital_in(async_session, game_id=game.id, store_id=store.id, amount_cents=100)
+    await async_session.refresh(store)
+    assert store.cash_cents == 100
+    assert owner.balance_cents == 0
+
+    result = await service.personal_expense(
+        async_session, game_id=game.id, store_id=store.id, amount_cents=1000, allow_debt=True
+    )
+
+    assert result.status == 'charged_debt'
+    assert result.operation is not None
+    assert result.operation.type == OperationType.PERSONAL_EXPENSE
+    assert result.operation.owner_delta_cents == -1000
+    assert result.operation.owner_cash_after_cents == -1000  # владелец в минус
+
+    # last_living_cost_day должен сдвинуться
+    await async_session.commit()
+    await async_session.refresh(game)
+    assert game.last_living_cost_day == 7
+
+
+@pytest.mark.asyncio
 async def test_sale_happy_path(async_session: AsyncSession):
     """sale: успешная продажа с расчётом COGS (средневзвешенная себестоимость)."""
     service = OperationService()
