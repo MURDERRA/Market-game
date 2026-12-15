@@ -327,6 +327,11 @@ class OperationService:
                     store_cash_delta_cents = validated_store_amount
                 if validated_owner_amount is not None:
                     owner_delta_cents = -validated_owner_amount
+            elif op_type == OperationType.INVESTMENT:
+                if validated_store_amount is not None:
+                    store_cash_delta_cents = -validated_store_amount
+                if validated_owner_amount is not None:
+                    owner_delta_cents = -validated_owner_amount
             elif op_type == OperationType.EXPENSE:
                 if allow_overdraft and store is not None and store.cash_cents < validated_amount:
                     # allow_overdraft: списываем всё, что есть в кассе
@@ -344,6 +349,19 @@ class OperationService:
                 raise InvalidAmountError(
                     0, 'owner_investment: хотя бы одна из сумм должна быть >= 1 копейки'
                 )
+            if validated_owner_amount is not None and owner.balance_cents < validated_owner_amount:
+                raise InsufficientOwnerBalanceError(validated_owner_amount, owner.balance_cents)
+
+        # Валидация INVESTMENT: не оба 0, обе суммы >= 0, балансы достаточны
+        if op_type == OperationType.INVESTMENT:
+            if (validated_store_amount or 0) == 0 and (validated_owner_amount or 0) == 0:
+                raise InvalidAmountError(
+                    0, 'investment: хотя бы одна из сумм должна быть >= 1 копейки'
+                )
+            if (validated_store_amount or 0) < 0 or (validated_owner_amount or 0) < 0:
+                raise InvalidAmountError(0, 'investment: суммы не могут быть отрицательными')
+            if validated_store_amount is not None and store.cash_cents < validated_store_amount:
+                raise InsufficientStoreCashError(store.id, validated_store_amount, store.cash_cents)
             if validated_owner_amount is not None and owner.balance_cents < validated_owner_amount:
                 raise InsufficientOwnerBalanceError(validated_owner_amount, owner.balance_cents)
 
@@ -821,13 +839,18 @@ class OperationService:
         comment: str | None = None,
         source: OperationSource = OperationSource.MANUAL,
     ) -> Operation:
-        """Инвестировать средства (из кассы и/или личного счёта)."""
+        """Инвестировать средства (из кассы и/или личного счёта).
+
+        from_store_cents — сумма, списываемая с кассы.
+        from_owner_cents — сумма, списываемая с личного счёта владельца.
+        """
         return await self.execute_op(
             session,
             game_id,
             store_id,
             OperationType.INVESTMENT,
-            amount_cents=from_store_cents + from_owner_cents,
+            store_amount_cents=from_store_cents,
+            owner_amount_cents=from_owner_cents,
             comment=comment,
             source=source,
         )
