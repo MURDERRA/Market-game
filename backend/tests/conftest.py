@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.db.base import Base
-from app.db.models import Game, OwnerAccount, Store
+from app.db.models import Game, OwnerAccount, Product, Store, StoreProduct
 
 
 @pytest.fixture
@@ -53,6 +53,26 @@ async def async_session():
 
             store = Store(game_id=game.id, name='Тестовая точка', cash_cents=0)
             session.add(store)
+            await session.flush()
+
+            product = Product(
+                game_id=game.id,
+                code='TEST-PROD-1',
+                name='Тестовый товар',
+                category='Еда',
+                base_buy_price_cents=2000,
+                base_sell_price_cents=3000,
+            )
+            session.add(product)
+            await session.flush()
+
+            store_product = StoreProduct(
+                store_id=store.id,
+                product_id=product.id,
+                quantity=0,
+                inventory_value_cents=0,
+            )
+            session.add(store_product)
             await session.flush()
 
             owner = OwnerAccount(game_id=game.id, balance_cents=0)

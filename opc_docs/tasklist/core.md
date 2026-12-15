@@ -25,7 +25,7 @@
   - **Ссылки:** `opc_docs/plan/core.md` — Таблица операций
   - **Acceptance:** Метод `service.capital_in(session, game_id, amount)` записывает Operation type=capital_in с дельтами store=+amount, owner=0. Сумма amount ≥ 1 копейки (domain error иначе). При успехе кэш store.cash_cents прибавляется на amount. Unit-тест: Happy path + tentativa с amount=0 → ошибка.
 
-- [ ] **4. Operation: supply**
+- [x] **4. Operation: supply** (завершена, ruff чист, все тесты проходят)
   - **Ссылки:** `opc_docs/plan/core.md` — Таблица операций
   - **Acceptance:** Метод `service.supply(session, game_id, store_id, lines)` принимает список (product_id, qty, unit_price_cents). Валидирует: product существует, StoreProduct.quantity + резерв ≥ qty для каждой строки, total_cents = qty × unit_price_cents. Обновляет: StoreProduct.quantity += Σqty_delta, StoreProduct.inventory_value_cents += Σtotal_cents. Unit-тест: полная поставка + попытка превысить вместимость → ошибка.
 
@@ -33,7 +33,7 @@
   - **Ссылки:** `opc_docs/plan/core.md` — OperationService; `opc_docs/prd/core.prd.md` — Стоимость запаса, COGS
   - **Acceptance:** Метод `service.sale(session, game_id, store_id, lines)` валидирует остаток по каждой строке (≥ qty), вычисляет cogs_cents = `round_half_up(value × qty / stock)` целыми числами (при продаже последней единицы — cogs = value целиком). В строках записываем qty_delta (−), total_cents (= qty × unit_price), value_delta_cents (= −total_cents + cogs), cogs_cents. Обновляет кэши: inventory_value_cents -= cogs, quantity -= qty. Unit-тест: частичная продажа, продажа последней единицы, округление .5 вверх.
 
-- [ ] **6. Operation: expense**
+- [x] **6. Operation: expense** (завершена, ruff чист, все 8 тестов проходят)
   - **Ссылки:** `opc_docs/plan/core.md` — Таблица операций
   - **Acceptance:** Метод `service.expense(session, game_id, store_id, amount, allow_overdraft=False)` списывает amount из store.cash_cents. При allow_overdraft=False: доменная ошибка если cash < amount. При allow_overdraft=True: списывает что может, дельта отражает реальное изменение. В награмине нет строк (OperationLine). Unit-тест: хватает средств + не хватает при False.
 

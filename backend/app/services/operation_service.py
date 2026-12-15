@@ -20,6 +20,7 @@ from app.db.models import (
     OperationSource,
     OperationType,
     OwnerAccount,
+    Product,
     Store,
     StoreProduct,
 )
@@ -30,6 +31,7 @@ from app.domain.errors import (
     InsufficientOwnerBalanceError,
     InsufficientStoreCashError,
     InvalidAmountError,
+    ProductNotFoundError,
     StoreNotFoundError,
     StoreProductNotFoundError,
 )
@@ -244,6 +246,7 @@ class OperationService:
         counterparty_cash_delta_cents: int | None = None,
         comment: str | None = None,
         source: OperationSource = OperationSource.MANUAL,
+        allow_overdraft: bool = False,
     ) -> Operation:
         """Общая точка входа для проведения любой операции.
 
@@ -258,7 +261,7 @@ class OperationService:
             validated_amount = self._validate_amount(amount_cents, 'amount_cents')
 
         # 3. Валидация строк (если заданы)
-        validated_lines: list[dict[str, Any]] | None = None
+        validated_lines: list[dict[str, Any]] = []
         if lines is not None:
             seen_pairs: set[tuple[int, int]] = set()
             for line in lines:
@@ -279,8 +282,7 @@ class OperationService:
                     }
                 )
 
-        # 4. Расчёт дельт и снимков (базовая реализация, уточняется в задачах #3-#13)
-        #    Здесь только каркас: реальная логика дельт реализуется в публичных методах.
+        # 4. Расчёт дельт и снимков строк (для типов с линиями: SUPPLY, SALE, TRANSFER)
         day = game.day
         store_cash_delta_cents = 0
         owner_delta_cents = 0
@@ -295,9 +297,63 @@ class OperationService:
                 store_cash_delta_cents = validated_amount
                 owner_delta_cents = -validated_amount
             elif op_type == OperationType.EXPENSE:
-                store_cash_delta_cents = -validated_amount
+                if allow_overdraft and store is not None and store.cash_cents < validated_amount:
+                    # allow_overdraft: списываем всё, что есть в кассе
+                    store_cash_delta_cents = -store.cash_cents
+                else:
+                    store_cash_delta_cents = -validated_amount
             elif op_type == OperationType.INTERNAL_TRANSFER:
                 store_cash_delta_cents = -validated_amount
+
+        # Загружаем/создаём StoreProduct для каждой строки (только для типов с линиями)
+        store_products: dict[int, StoreProduct] = {}  # product_id -> StoreProduct
+        total_cents_by_product: dict[int, int] = {}  # product_id -> total_cents
+
+        if validated_lines:
+            from sqlalchemy import select
+
+            for line in validated_lines:
+                product_id = line['product_id']
+                qty = line['qty']
+                unit_price = line['unit_price_cents']
+                total_cents = qty * unit_price
+
+                # Проверяем, что продукт существует
+                product = await session.get(Product, product_id)
+                if product is None:
+                    raise ProductNotFoundError(product_id)
+                if product.game_id != game_id:
+                    raise DomainError(
+                        code='PRODUCT_NOT_IN_GAME',
+                        message=f'Товар {product_id} не pertenece к игре {game_id}',
+                        details={'product_id': product_id, 'game_id': game_id},
+                    )
+
+                # Загружаем или создаём StoreProduct (для SUPPLY создаём с нулями)
+                sp = await session.execute(
+                    select(StoreProduct).where(
+                        StoreProduct.store_id == store_id,
+                        StoreProduct.product_id == product_id,
+                    )
+                )
+                sp_obj = sp.scalar_one_or_none()
+                if sp_obj is None:
+                    # Для SUPPLY создаём новую запись с нулями
+                    sp_obj = StoreProduct(
+                        store_id=store_id,
+                        product_id=product_id,
+                        quantity=0,
+                        inventory_value_cents=0,
+                    )
+                    session.add(sp_obj)
+                    await session.flush()  # получаем id
+
+                store_products[product_id] = sp_obj
+                total_cents_by_product[product_id] = total_cents
+
+            # Для SUPPLY: cash_delta = -сумма всех total_cents
+            if op_type == OperationType.SUPPLY:
+                store_cash_delta_cents = -sum(total_cents_by_product.values())
 
         store_cash_after_cents = (store.cash_cents if store else 0) + store_cash_delta_cents
         owner_cash_after_cents = owner.balance_cents + owner_delta_cents
@@ -310,7 +366,7 @@ class OperationService:
         if owner_cash_after_cents < INT64_MIN:
             raise InsufficientOwnerBalanceError(abs(owner_delta_cents), owner.balance_cents)
 
-        # 6. Запись в журнал + кэши + audit
+        # 6. Запись в журнал
         op = await self._write_operation(
             session,
             game_id=game_id,
@@ -360,14 +416,75 @@ class OperationService:
                 day=day,
             )
 
-        # Строки операции (если есть)
-        if validated_lines:
-            for _line in validated_lines:
-                # StoreProduct загружается в публичных методах; здесь только каркас
-                pass
+        # 7. Строки операции (для типов с линиями)
+        if validated_lines and store_products:
+            for line in validated_lines:
+                product_id = line['product_id']
+                qty = line['qty']
+                unit_price = line['unit_price_cents']
+                total_cents = total_cents_by_product[product_id]
+                sp_obj = store_products[product_id]
 
-        # Финальный flush: все изменения кэшей (Store.cash_cents, OwnerAccount.balance_cents
-        # и CacheAudit) отправляются в БД. Коммит остаётся у вызывающего.
+                # Снимки до изменения
+                qty_before = sp_obj.quantity
+                value_before = sp_obj.inventory_value_cents
+
+                # Применяем изменения к StoreProduct
+                if op_type == OperationType.SUPPLY:
+                    sp_obj.quantity += qty
+                    sp_obj.inventory_value_cents += total_cents
+                    qty_delta = qty
+                    value_delta_cents = total_cents
+                    cogs_cents = 0
+
+                qty_after = sp_obj.quantity
+                inventory_value_after_cents = sp_obj.inventory_value_cents
+
+                # Записываем строку операции
+                await self._write_operation_line(
+                    session,
+                    operation_id=op.id,
+                    store_id=store_id,
+                    product_id=product_id,
+                    store_product_id=sp_obj.id,
+                    qty_delta=qty_delta,
+                    unit_price_cents=unit_price,
+                    total_cents=total_cents,
+                    cogs_cents=cogs_cents,
+                    value_delta_cents=value_delta_cents,
+                    qty_after=qty_after,
+                    inventory_value_after_cents=inventory_value_after_cents,
+                )
+
+                # CacheAudit для остатка и стоимости запаса
+                await self._write_cache_audit(
+                    session,
+                    operation_id=op.id,
+                    game_id=game_id,
+                    store_id=store_id,
+                    product_id=product_id,
+                    entity=CacheAuditEntity.STOCK,
+                    before_cents=qty_before,
+                    delta_cents=qty_delta,
+                    after_cents=qty_after,
+                    day=day,
+                )
+                await self._write_cache_audit(
+                    session,
+                    operation_id=op.id,
+                    game_id=game_id,
+                    store_id=store_id,
+                    product_id=product_id,
+                    entity=CacheAuditEntity.INVENTORY_VALUE,
+                    before_cents=value_before,
+                    delta_cents=value_delta_cents,
+                    after_cents=inventory_value_after_cents,
+                    day=day,
+                )
+
+        # Финальный flush: все изменения кэшей (Store.cash_cents, OwnerAccount.balance_cents,
+        # StoreProduct.quantity/inventory_value, CacheAudit) отправляются в БД.
+        # Коммит остаётся у вызывающего.
         await session.flush()
 
         # Сервис НЕ коммитит — коммит у вызывающего
@@ -449,13 +566,18 @@ class OperationService:
         comment: str | None = None,
         source: OperationSource = OperationSource.MANUAL,
     ) -> Operation:
-        """Списать расход из кассы."""
+        """Списать расход из кассы.
+
+        Если allow_overdraft=True и средств недостаточно, списывается всё,
+        что есть (кэш обнуляется). Если False — доменная ошибка.
+        """
         return await self.execute_op(
             session,
             game_id,
             store_id,
             OperationType.EXPENSE,
             amount_cents=amount_cents,
+            allow_overdraft=allow_overdraft,
             comment=comment,
             source=source,
         )
