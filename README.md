@@ -107,6 +107,12 @@ just lint       # ruff + tsc
 8. **Тесты** — `pytest` в `backend/` проходит (1 тест: `test_health_returns_ok`).
 9. **Lint** — `ruff check .` и `npx tsc --noEmit` проходят без ошибок.
 
+## Документация
+
+- [`CHANGELOG.md`](CHANGELOG.md) — история изменений по релизам/тикетам.
+- [`opc_docs/summary/preparations-summary.md`](opc_docs/summary/preparations-summary.md) — сводка по Этапу 0.
+- [`main_docs/PLAN.md`](main_docs/PLAN.md) — план всех этапов реализации.
+
 ## Статус
 
-Этап 0 «Подготовка v1» — выполнен. Бэкенд отвечает на `/health`, фронт открывается и проксирует запросы к бэкенду.
+Этап 0 «Подготовка v1» — **выполнен**. Бэкенд отвечает на `/health`, фронт открывается и проксирует запросы к бэкенду. Следующий этап — Этап 1 «Ядро: журнал, деньги, личный счёт».

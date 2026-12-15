@@ -229,3 +229,4 @@ AGENTS.local.md
 .opencode
 basemind*
 .venv/package-lock.json
+*.db

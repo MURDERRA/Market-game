@@ -1,5 +1,5 @@
-# Настройки личных расходов владельца — только структура, без заполнения данными
-living_cost_cents: 0
-interval_days: 0
-reputation_penalty_debt: 0
-reputation_penalty_expense_miss: 0
+# Настройки личных расходов владельца
+living_cost_cents: 5000
+interval_days: 7
+reputation_penalty_debt: 10
+reputation_penalty_expense_miss: 15
