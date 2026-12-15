@@ -41,7 +41,7 @@
   - **Ссылки:** `opc_docs/plan/core.md` — Таблица операций
   - **Acceptance:** Метод `service.withdrawal(session, game_id, store_id, amount)` списывает amount из store.cash_cents и прибавляет amount к owner.balance_cents (paired delta). Валидирует: store.cash_cents ≥ amount. Unit-тест: успешный вывод + попытка при недостатке cash → ошибка.
 
-- [ ] **8. Operation: owner_investment**
+- [x] **8. Operation: owner_investment** (завершена, ruff чист, все 17 тестов проходят)
   - **Ссылки:** `opc_docs/plan/core.md` — Таблица операций
   - **Acceptance:** Метод `service.owner_investment(session, game_id, store_amount, owner_amount)`: store.cash_cents − store_amount, owner.balance_cents − owner_amount. Валидирует: store.cash_cents ≥ store_amount **и** owner.balance_cents ≥ owner_amount. Оба Amount ≥ 0 и не оба 0 одновременно. Unit-тест: oba слагаемых внутри лимитов + одно превышает лимит → ошибка.
 

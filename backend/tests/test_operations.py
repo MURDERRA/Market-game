@@ -274,6 +274,127 @@ async def test_expense_insufficient_cash_rejected(async_session: AsyncSession):
 
 
 @pytest.mark.asyncio
+async def test_owner_investment_happy_path(async_session: AsyncSession):
+    """owner_investment: успешное вложение средств (оба слагаемых в пределах лимитов)."""
+    service = OperationService()
+
+    from app.db.models import Game, OwnerAccount, Store
+
+    game = await async_session.get(Game, 1)
+    store = await async_session.get(Store, 1)
+    owner = await async_session.get(OwnerAccount, 1)
+    assert game is not None and store is not None and owner is not None
+
+    # Вносим капитал в кассу
+    await service.capital_in(async_session, game_id=game.id, store_id=store.id, amount_cents=10_000)
+    await async_session.refresh(store)
+    initial_cash = store.cash_cents
+    assert initial_cash == 10_000
+
+    # Дадим владельцу баланс через withdrawal (влад. +X, касса -X)
+    await service.withdrawal(async_session, game_id=game.id, store_id=store.id, amount_cents=5_000)
+    await async_session.refresh(owner)
+    assert owner.balance_cents == 5_000
+    owner_balance_before_inv = owner.balance_cents  # 5_000
+    await async_session.refresh(store)
+    store_cash_before_inv = store.cash_cents  # 10_000 - 5_000 = 5_000
+
+    from_store = 2_000  # добавляем в кассу
+    from_owner = 1_000  # списываем с владельца
+
+    op = await service.owner_investment(
+        async_session,
+        game_id=game.id,
+        store_id=store.id,
+        from_store_cents=from_store,
+        from_owner_cents=from_owner,
+    )
+
+    # Проверяем журнал: касса +2000, владелец -1000
+    assert op.id is not None
+    assert op.type == OperationType.OWNER_INVESTMENT
+    assert op.store_cash_delta_cents == from_store
+    assert op.store_cash_after_cents == store_cash_before_inv + from_store
+    assert op.owner_delta_cents == -from_owner
+    assert op.owner_cash_after_cents == owner_balance_before_inv - from_owner
+    assert op.day == 1
+
+    # Проверяем кэши
+    await async_session.refresh(store)
+    assert store.cash_cents == store_cash_before_inv + from_store  # 5_000 + 2_000 = 7_000
+    await async_session.refresh(owner)
+    assert owner.balance_cents == 4_000  # 5_000 - 1_000
+
+    await async_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_owner_investment_owner_insufficient_balance_rejected(async_session: AsyncSession):
+    """owner_investment: owner.balance_cents < from_owner_cents → ошибка."""
+    service = OperationService()
+
+    from app.db.models import Game, OwnerAccount, Store
+
+    game = await async_session.get(Game, 1)
+    store = await async_session.get(Store, 1)
+    owner = await async_session.get(OwnerAccount, 1)
+    assert game is not None and store is not None and owner is not None
+
+    # Владелец имеет 0, пытаемся вложить 1000 с его счёта
+    with pytest.raises(Exception) as exc_info:
+        await service.owner_investment(
+            async_session,
+            game_id=game.id,
+            store_id=store.id,
+            from_store_cents=0,
+            from_owner_cents=1000,
+        )
+
+    assert exc_info.value.code == 'INSUFFICIENT_OWNER_BALANCE'
+
+    # Операция не записана
+    from sqlalchemy import select as sa_select
+
+    result = await async_session.execute(
+        sa_select(Operation).where(Operation.type == OperationType.OWNER_INVESTMENT)
+    )
+    investments = result.scalars().all()
+    assert len(investments) == 0
+
+
+@pytest.mark.asyncio
+async def test_owner_investment_both_zero_rejected(async_session: AsyncSession):
+    """owner_investment: оба слагаемых 0 → ошибка."""
+    service = OperationService()
+
+    from app.db.models import Game, Store
+
+    game = await async_session.get(Game, 1)
+    store = await async_session.get(Store, 1)
+    assert game is not None and store is not None
+
+    with pytest.raises(Exception) as exc_info:
+        await service.owner_investment(
+            async_session,
+            game_id=game.id,
+            store_id=store.id,
+            from_store_cents=0,
+            from_owner_cents=0,
+        )
+
+    assert exc_info.value.code == 'INVALID_AMOUNT'
+
+    # Операция не записана
+    from sqlalchemy import select as sa_select
+
+    result = await async_session.execute(
+        sa_select(Operation).where(Operation.type == OperationType.OWNER_INVESTMENT)
+    )
+    investments = result.scalars().all()
+    assert len(investments) == 0
+
+
+@pytest.mark.asyncio
 async def test_sale_happy_path(async_session: AsyncSession):
     """sale: успешная продажа с расчётом COGS (средневзвешенная себестоимость)."""
     service = OperationService()

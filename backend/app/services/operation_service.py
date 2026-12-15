@@ -242,6 +242,8 @@ class OperationService:
         op_type: OperationType,
         *,
         amount_cents: int | None = None,
+        store_amount_cents: int | None = None,
+        owner_amount_cents: int | None = None,
         lines: list[dict[str, Any]] | None = None,
         counterparty_store_id: int | None = None,
         counterparty_cash_delta_cents: int | None = None,
@@ -256,10 +258,21 @@ class OperationService:
         # 1. Загрузка агрегатов
         game, owner, store = await self._load_aggregates(session, game_id, store_id)
 
-        # 2. Валидация суммы операции (если задана)
+        # 2. Валидация сумм операции (если заданы)
         validated_amount: int | None = None
+        validated_store_amount: int | None = None
+        validated_owner_amount: int | None = None
+
         if amount_cents is not None:
             validated_amount = self._validate_amount(amount_cents, 'amount_cents')
+        if store_amount_cents is not None:
+            validated_store_amount = self._validate_nonnegative_amount(
+                store_amount_cents, 'store_amount_cents'
+            )
+        if owner_amount_cents is not None:
+            validated_owner_amount = self._validate_nonnegative_amount(
+                owner_amount_cents, 'owner_amount_cents'
+            )
 
         # 3. Валидация строк (если заданы)
         validated_lines: list[dict[str, Any]] = []
@@ -288,15 +301,22 @@ class OperationService:
         store_cash_delta_cents = 0
         owner_delta_cents = 0
 
-        if validated_amount is not None:
+        any_amount = (
+            validated_amount is not None
+            or validated_store_amount is not None
+            or validated_owner_amount is not None
+        )
+        if any_amount:
             if op_type == OperationType.CAPITAL_IN:
                 store_cash_delta_cents = validated_amount
             elif op_type == OperationType.WITHDRAWAL:
                 store_cash_delta_cents = -validated_amount
                 owner_delta_cents = validated_amount
             elif op_type == OperationType.OWNER_INVESTMENT:
-                store_cash_delta_cents = validated_amount
-                owner_delta_cents = -validated_amount
+                if validated_store_amount is not None:
+                    store_cash_delta_cents = validated_store_amount
+                if validated_owner_amount is not None:
+                    owner_delta_cents = -validated_owner_amount
             elif op_type == OperationType.EXPENSE:
                 if allow_overdraft and store is not None and store.cash_cents < validated_amount:
                     # allow_overdraft: списываем всё, что есть в кассе
@@ -305,6 +325,15 @@ class OperationService:
                     store_cash_delta_cents = -validated_amount
             elif op_type == OperationType.INTERNAL_TRANSFER:
                 store_cash_delta_cents = -validated_amount
+
+        # Валидация OWNER_INVESTMENT: не оба 0, баланс владельца достаточен
+        if op_type == OperationType.OWNER_INVESTMENT:
+            if (validated_store_amount or 0) == 0 and (validated_owner_amount or 0) == 0:
+                raise InvalidAmountError(
+                    0, 'owner_investment: хотя бы одна из сумм должна быть >= 1 копейки'
+                )
+            if validated_owner_amount is not None and owner.balance_cents < validated_owner_amount:
+                raise InsufficientOwnerBalanceError(validated_owner_amount, owner.balance_cents)
 
         # Загружаем/создаём StoreProduct для каждой строки (только для типов с линиями)
         store_products: dict[int, StoreProduct] = {}  # product_id -> StoreProduct
@@ -639,18 +668,24 @@ class OperationService:
         session: AsyncSession,
         game_id: int,
         store_id: int,
-        amount_cents: int,
+        from_store_cents: int,
+        from_owner_cents: int,
         *,
         comment: str | None = None,
         source: OperationSource = OperationSource.MANUAL,
     ) -> Operation:
-        """Вложить личные средства в кассу."""
+        """Вложить личные средства в кассу (из кассы и/или личного счёта).
+
+        from_store_cents — сумма, добавляемая в кассу (из личного счёта владельца).
+        from_owner_cents — сумма, списываемая с личного счёта владельца.
+        """
         return await self.execute_op(
             session,
             game_id,
             store_id,
             OperationType.OWNER_INVESTMENT,
-            amount_cents=amount_cents,
+            store_amount_cents=from_store_cents,
+            owner_amount_cents=from_owner_cents,
             comment=comment,
             source=source,
         )
