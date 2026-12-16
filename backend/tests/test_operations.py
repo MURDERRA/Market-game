@@ -1053,3 +1053,646 @@ async def test_withdrawal_insufficient_cash_rejected(async_session: AsyncSession
     )
     withdrawals = result.scalars().all()
     assert len(withdrawals) == 0
+
+
+@pytest.mark.asyncio
+async def test_transfer_happy_path(async_session: AsyncSession):
+    """transfer: успешное перемещение товара между точками."""
+    service = OperationService()
+
+    from app.db.models import Game, Product, Store, StoreProduct
+
+    game = await async_session.get(Game, 1)
+    store1 = await async_session.get(Store, 1)
+    store2 = await async_session.get(Store, 2)
+    product = await async_session.get(Product, 1)
+    assert game is not None and store1 is not None and store2 is not None and product is not None
+
+    # Вносим капитал в кассу store1 (10 единиц × 2000 = 20000)
+    await service.capital_in(
+        async_session, game_id=game.id, store_id=store1.id, amount_cents=20_000
+    )
+    # Поставляем товар в store1
+    await service.supply(
+        async_session,
+        game_id=game.id,
+        store_id=store1.id,
+        lines=[{'product_id': product.id, 'qty': 10, 'unit_price_cents': 2_000}],
+    )
+    await async_session.refresh(store1)
+    await async_session.refresh(product)
+
+    # Проверяем остаток в store1
+    sp1 = await async_session.get(StoreProduct, 1)
+    assert sp1.quantity == 10
+    assert sp1.inventory_value_cents == 20_000
+
+    # Перемещаем 3 единицы из store1 в store2
+    op = await service.transfer(
+        async_session,
+        game_id=game.id,
+        store_id=store1.id,
+        dest_store_id=store2.id,
+        lines=[{'product_id': product.id, 'qty': 3}],
+    )
+
+    # Проверяем журнал
+    assert op.id is not None
+    assert op.type == OperationType.TRANSFER
+    assert op.store_cash_delta_cents == 0
+    assert op.owner_delta_cents == 0
+
+    # Проверяем строки (должно быть 2: источник и назначение)
+    from sqlalchemy import select as sa_select
+
+    from app.db.models import OperationLine
+
+    lines_result = await async_session.execute(
+        sa_select(OperationLine).where(OperationLine.operation_id == op.id)
+    )
+    lines = lines_result.scalars().all()
+    assert len(lines) == 2
+
+    # Источник: qty_delta = -3, value_delta < 0
+    source_line = next(line for line in lines if line.store_id == store1.id)
+    assert source_line.qty_delta == -3
+    assert source_line.value_delta_cents < 0  # стоимость уходит
+    assert source_line.cogs_cents == 0
+
+    # Назначение: qty_delta = +3, value_delta > 0
+    dest_line = next(line for line in lines if line.store_id == store2.id)
+    assert dest_line.qty_delta == 3
+    assert dest_line.value_delta_cents > 0  # стоимость приходит
+    assert dest_line.cogs_cents == 0
+
+    # Проверяем кэши: store1 остаток 7, store2 остаток 3
+    await async_session.refresh(sp1)
+    assert sp1.quantity == 7
+    # value_delta должно равняться стоимости 3 единиц: 20000 * 3 / 10 = 6000
+    assert sp1.inventory_value_cents == 14_000  # 20000 - 6000
+
+    # StoreProduct для store2 должен быть создан
+    sp2_result = await async_session.execute(
+        sa_select(StoreProduct).where(
+            StoreProduct.store_id == store2.id, StoreProduct.product_id == product.id
+        )
+    )
+    sp2 = sp2_result.scalar_one()
+    assert sp2.quantity == 3
+    assert sp2.inventory_value_cents == 6_000
+
+    await async_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_transfer_insufficient_stock_rejected(async_session: AsyncSession):
+    """transfer: не хватает остатка у источника → ошибка."""
+    service = OperationService()
+
+    from app.db.models import Game, Product, Store
+
+    game = await async_session.get(Game, 1)
+    store1 = await async_session.get(Store, 1)
+    store2 = await async_session.get(Store, 2)
+    product = await async_session.get(Product, 1)
+    assert game is not None and store1 is not None and store2 is not None and product is not None
+
+    # В store1 товара нет (quantity=0)
+    # Пытаемся переместить 5 единиц
+    with pytest.raises(Exception) as exc_info:
+        await service.transfer(
+            async_session,
+            game_id=game.id,
+            store_id=store1.id,
+            dest_store_id=store2.id,
+            lines=[{'product_id': product.id, 'qty': 5}],
+        )
+
+    assert exc_info.value.code == 'INSUFFICIENT_STOCK'
+
+    # Операция не записана
+    from sqlalchemy import select as sa_select
+
+    result = await async_session.execute(
+        sa_select(Operation).where(Operation.type == OperationType.TRANSFER)
+    )
+    transfers = result.scalars().all()
+    assert len(transfers) == 0
+
+
+@pytest.mark.asyncio
+async def test_transfer_same_store_rejected(async_session: AsyncSession):
+    """transfer: source == dest → ошибка."""
+    service = OperationService()
+
+    from app.db.models import Game, Product, Store
+
+    game = await async_session.get(Game, 1)
+    store1 = await async_session.get(Store, 1)
+    product = await async_session.get(Product, 1)
+    assert game is not None and store1 is not None and product is not None
+
+    # Пытаемся переместить в ту же точку
+    with pytest.raises(Exception) as exc_info:
+        await service.transfer(
+            async_session,
+            game_id=game.id,
+            store_id=store1.id,
+            dest_store_id=store1.id,
+            lines=[{'product_id': product.id, 'qty': 1}],
+        )
+
+    assert exc_info.value.code == 'INVALID_AMOUNT'
+
+    # Операция не записана
+    from sqlalchemy import select as sa_select
+
+    result = await async_session.execute(
+        sa_select(Operation).where(Operation.type == OperationType.TRANSFER)
+    )
+    transfers = result.scalars().all()
+    assert len(transfers) == 0
+
+
+@pytest.mark.asyncio
+async def test_transfer_no_dest_store_rejected(async_session: AsyncSession):
+    """transfer: dest_store_id не передан → ошибка."""
+    service = OperationService()
+
+    from app.db.models import Game, Product, Store
+
+    game = await async_session.get(Game, 1)
+    store1 = await async_session.get(Store, 1)
+    product = await async_session.get(Product, 1)
+    assert game is not None and store1 is not None and product is not None
+
+    # Пытаемся вызвать transfer без dest_store_id (через execute_op напрямую)
+    with pytest.raises(Exception) as exc_info:
+        await service.execute_op(
+            async_session,
+            game_id=game.id,
+            store_id=store1.id,
+            op_type=OperationType.TRANSFER,
+            lines=[{'product_id': product.id, 'qty': 1}],
+            dest_store_id=None,  # явно None
+        )
+
+    assert exc_info.value.code == 'INVALID_AMOUNT'
+
+    # Операция не записана
+    from sqlalchemy import select as sa_select
+
+    result = await async_session.execute(
+        sa_select(Operation).where(Operation.type == OperationType.TRANSFER)
+    )
+    transfers = result.scalars().all()
+    assert len(transfers) == 0
+
+
+@pytest.mark.asyncio
+async def test_internal_transfer_happy_path(async_session: AsyncSession):
+    """internal_transfer: успешный перевод денег между кассами."""
+    service = OperationService()
+
+    from app.db.models import Game, Store
+
+    game = await async_session.get(Game, 1)
+    store1 = await async_session.get(Store, 1)
+    store2 = await async_session.get(Store, 2)
+    assert game is not None and store1 is not None and store2 is not None
+
+    # Вносим капитал в кассу store1: 10_000
+    await service.capital_in(
+        async_session, game_id=game.id, store_id=store1.id, amount_cents=10_000
+    )
+    await async_session.refresh(store1)
+    assert store1.cash_cents == 10_000
+
+    # Переводим 3_000 из store1 в store2
+    op = await service.internal_transfer(
+        async_session,
+        game_id=game.id,
+        store_id=store1.id,
+        amount_cents=3_000,
+        dest_store_id=store2.id,
+    )
+
+    # Проверяем журнал
+    assert op.id is not None
+    assert op.type == OperationType.INTERNAL_TRANSFER
+    assert op.store_cash_delta_cents == -3_000
+    assert op.store_cash_after_cents == 7_000
+    assert op.owner_delta_cents == 0
+    assert op.counterparty_store_id == store2.id
+    assert op.counterparty_cash_delta_cents == 3_000
+
+    # Проверяем кэши: store1 = 7_000, store2 = 3_000
+    await async_session.refresh(store1)
+    assert store1.cash_cents == 7_000
+    await async_session.refresh(store2)
+    assert store2.cash_cents == 3_000
+
+    await async_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_internal_transfer_insufficient_cash_rejected(async_session: AsyncSession):
+    """internal_transfer: не хватает денег в кассе источника → ошибка."""
+    service = OperationService()
+
+    from app.db.models import Game, Store
+
+    game = await async_session.get(Game, 1)
+    store1 = await async_session.get(Store, 1)
+    store2 = await async_session.get(Store, 2)
+    assert game is not None and store1 is not None and store2 is not None
+
+    # Касса store1 пуста
+    # Пытаемся перевести 1_000
+    with pytest.raises(Exception) as exc_info:
+        await service.internal_transfer(
+            async_session,
+            game_id=game.id,
+            store_id=store1.id,
+            amount_cents=1_000,
+            dest_store_id=store2.id,
+        )
+
+    assert exc_info.value.code == 'INSUFFICIENT_STORE_CASH'
+
+    # Операция не записана
+    from sqlalchemy import select as sa_select
+
+    result = await async_session.execute(
+        sa_select(Operation).where(Operation.type == OperationType.INTERNAL_TRANSFER)
+    )
+    transfers = result.scalars().all()
+    assert len(transfers) == 0
+
+
+@pytest.mark.asyncio
+async def test_internal_transfer_same_store_rejected(async_session: AsyncSession):
+    """internal_transfer: source == dest → ошибка."""
+    service = OperationService()
+
+    from app.db.models import Game, Store
+
+    game = await async_session.get(Game, 1)
+    store1 = await async_session.get(Store, 1)
+    assert game is not None and store1 is not None
+
+    # Пытаемся перевести в ту же точку
+    with pytest.raises(Exception) as exc_info:
+        await service.internal_transfer(
+            async_session,
+            game_id=game.id,
+            store_id=store1.id,
+            amount_cents=1_000,
+            dest_store_id=store1.id,
+        )
+
+    assert exc_info.value.code == 'INVALID_AMOUNT'
+
+    # Операция не записана
+    from sqlalchemy import select as sa_select
+
+    result = await async_session.execute(
+        sa_select(Operation).where(Operation.type == OperationType.INTERNAL_TRANSFER)
+    )
+    transfers = result.scalars().all()
+    assert len(transfers) == 0
+
+
+@pytest.mark.asyncio
+async def test_internal_transfer_no_dest_store_rejected(async_session: AsyncSession):
+    """internal_transfer: dest_store_id не передан → ошибка."""
+    service = OperationService()
+
+    from app.db.models import Game, Store
+
+    game = await async_session.get(Game, 1)
+    store1 = await async_session.get(Store, 1)
+    assert game is not None and store1 is not None
+
+    # Пытаемся вызвать internal_transfer без dest_store_id (через execute_op напрямую)
+    with pytest.raises(Exception) as exc_info:
+        await service.execute_op(
+            async_session,
+            game_id=game.id,
+            store_id=store1.id,
+            op_type=OperationType.INTERNAL_TRANSFER,
+            amount_cents=1_000,
+            counterparty_store_id=None,  # явно None
+        )
+
+    assert exc_info.value.code == 'INVALID_AMOUNT'
+
+    # Операция не записана
+    from sqlalchemy import select as sa_select
+
+    result = await async_session.execute(
+        sa_select(Operation).where(Operation.type == OperationType.INTERNAL_TRANSFER)
+    )
+    transfers = result.scalars().all()
+    assert len(transfers) == 0
+
+
+@pytest.mark.asyncio
+async def test_storno_supply_happy_path(async_session: AsyncSession):
+    """storno: успешное сторно поставки (возвращает кассу и остатки)."""
+    service = OperationService()
+
+    from sqlalchemy import select as sa_select
+
+    from app.db.models import Game, Operation, Product, Store, StoreProduct
+
+    game = await async_session.get(Game, 1)
+    store = await async_session.get(Store, 1)
+    product = await async_session.get(Product, 1)
+    assert game is not None and store is not None and product is not None
+
+    # Вносим капитал
+    await service.capital_in(async_session, game_id=game.id, store_id=store.id, amount_cents=20_000)
+    # Поставляем товар
+    await service.supply(
+        async_session,
+        game_id=game.id,
+        store_id=store.id,
+        lines=[{'product_id': product.id, 'qty': 10, 'unit_price_cents': 2_000}],
+    )
+    await async_session.refresh(store)
+    assert store.cash_cents == 0  # 20000 - 20000 = 0
+
+    sp = await async_session.get(StoreProduct, 1)
+    assert sp.quantity == 10
+    assert sp.inventory_value_cents == 20_000
+
+    # Находим операцию supply
+    from app.db.models import OperationLine
+
+    result = await async_session.execute(
+        sa_select(Operation).where(Operation.type == OperationType.SUPPLY)
+    )
+    supply_op = result.scalars().first()
+    assert supply_op is not None
+
+    # Сторно поставки
+    storno_op = await service.storno(
+        async_session,
+        game_id=game.id,
+        original_operation_id=supply_op.id,
+    )
+
+    # Проверяем журнал: STORNO с обратными дельтами
+    assert storno_op.type == OperationType.STORNO
+    assert storno_op.store_cash_delta_cents == 20_000  # касса вернула деньги
+    assert storno_op.store_cash_after_cents == 20_000
+    assert storno_op.owner_delta_cents == 0
+    # storno operation не имеет reversed_op_id
+    # (это исходная операция имеет reversed_op_id = storno.id)
+    assert storno_op.reversed_op_id is None
+
+    # Проверяем кэши: касса вернулась к 20_000, остатки обнулились
+    await async_session.refresh(store)
+    assert store.cash_cents == 20_000
+    await async_session.refresh(sp)
+    assert sp.quantity == 0
+    assert sp.inventory_value_cents == 0
+
+    # Проверяем строки STORNO (зеркальные)
+    lines_result = await async_session.execute(
+        sa_select(OperationLine).where(OperationLine.operation_id == storno_op.id)
+    )
+    storno_lines = lines_result.scalars().all()
+    assert len(storno_lines) == 1
+    assert storno_lines[0].qty_delta == -10
+    assert storno_lines[0].value_delta_cents == -20_000
+    assert storno_lines[0].cogs_cents == 0
+
+    # Проверяем, что оригинал помечен как сторнированный
+    await async_session.refresh(supply_op)
+    assert supply_op.reversed_op_id == storno_op.id
+
+    await async_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_storno_sale_happy_path(async_session: AsyncSession):
+    """storno: успешное сторно продажи (возвращает кассу и остатки с COGS)."""
+    service = OperationService()
+
+    from sqlalchemy import select as sa_select
+
+    from app.db.models import Game, Operation, Product, Store, StoreProduct
+
+    game = await async_session.get(Game, 1)
+    store = await async_session.get(Store, 1)
+    product = await async_session.get(Product, 1)
+    assert game is not None and store is not None and product is not None
+
+    # Вносим капитал
+    await service.capital_in(async_session, game_id=game.id, store_id=store.id, amount_cents=20_000)
+    # Поставляем товар
+    await service.supply(
+        async_session,
+        game_id=game.id,
+        store_id=store.id,
+        lines=[{'product_id': product.id, 'qty': 10, 'unit_price_cents': 2_000}],
+    )
+    # Продаем 3 единицы
+    await service.sale(
+        async_session,
+        game_id=game.id,
+        store_id=store.id,
+        lines=[{'product_id': product.id, 'qty': 3, 'unit_price_cents': 3_000}],
+    )
+    await async_session.refresh(store)
+    sp = await async_session.get(StoreProduct, 1)
+    # После продажи: cash = 20000 - 20000 + 9000 = 9000, qty = 7, value = 14000
+    assert store.cash_cents == 9_000
+    assert sp.quantity == 7
+    assert sp.inventory_value_cents == 14_000
+
+    # Находим операцию sale
+    from app.db.models import OperationLine
+
+    result = await async_session.execute(
+        sa_select(Operation).where(Operation.type == OperationType.SALE)
+    )
+    sale_op = result.scalars().first()
+    assert sale_op is not None
+
+    # Сторно продажи
+    storno_op = await service.storno(
+        async_session,
+        game_id=game.id,
+        original_operation_id=sale_op.id,
+    )
+
+    # Проверяем журнал: STORNO с обратными дельтами
+    assert storno_op.type == OperationType.STORNO
+    assert storno_op.store_cash_delta_cents == -9_000  # касса вернула выручку
+    assert storno_op.store_cash_after_cents == 0
+    # storno operation не имеет reversed_op_id
+    # (это исходная операция имеет reversed_op_id = storno.id)
+    assert storno_op.reversed_op_id is None
+
+    # Проверяем кэши: всё вернулось к состоянию после supply
+    await async_session.refresh(store)
+    assert store.cash_cents == 0  # 9000 - 9000 = 0
+    await async_session.refresh(sp)
+    assert sp.quantity == 10
+    assert sp.inventory_value_cents == 20_000
+
+    # Проверяем строки STORNO (зеркальные с отрицательным COGS)
+    lines_result = await async_session.execute(
+        sa_select(OperationLine).where(OperationLine.operation_id == storno_op.id)
+    )
+    storno_lines = lines_result.scalars().all()
+    assert len(storno_lines) == 1
+    assert storno_lines[0].qty_delta == 3
+    assert storno_lines[0].value_delta_cents == 6_000  # COGS вернулось
+    assert storno_lines[0].cogs_cents == -6_000  # отрицательный COGS
+
+    await async_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_storno_already_stornoed_rejected(async_session: AsyncSession):
+    """storno: попытка сторно уже сторонированной операции → ошибка."""
+    service = OperationService()
+
+    from sqlalchemy import select as sa_select
+
+    from app.db.models import Game, Operation, Product, Store
+
+    game = await async_session.get(Game, 1)
+    store = await async_session.get(Store, 1)
+    product = await async_session.get(Product, 1)
+    assert game is not None and store is not None and product is not None
+
+    await service.capital_in(async_session, game_id=game.id, store_id=store.id, amount_cents=20_000)
+    await service.supply(
+        async_session,
+        game_id=game.id,
+        store_id=store.id,
+        lines=[{'product_id': product.id, 'qty': 10, 'unit_price_cents': 2_000}],
+    )
+
+    result = await async_session.execute(
+        sa_select(Operation).where(Operation.type == OperationType.SUPPLY)
+    )
+    supply_op = result.scalars().first()
+
+    # Первый сторно
+    await service.storno(async_session, game_id=game.id, original_operation_id=supply_op.id)
+
+    # Второй сторно должен упасть
+    with pytest.raises(Exception) as exc_info:
+        await service.storno(async_session, game_id=game.id, original_operation_id=supply_op.id)
+
+    assert exc_info.value.code == 'ALREADY_STORNOED'
+
+
+@pytest.mark.asyncio
+async def test_storno_on_storno_rejected(async_session: AsyncSession):
+    """storno: попытка сторно операции STORNO → ошибка."""
+    service = OperationService()
+
+    from sqlalchemy import select as sa_select
+
+    from app.db.models import Game, Operation, Product, Store
+
+    game = await async_session.get(Game, 1)
+    store = await async_session.get(Store, 1)
+    product = await async_session.get(Product, 1)
+    assert game is not None and store is not None and product is not None
+
+    await service.capital_in(async_session, game_id=game.id, store_id=store.id, amount_cents=20_000)
+    await service.supply(
+        async_session,
+        game_id=game.id,
+        store_id=store.id,
+        lines=[{'product_id': product.id, 'qty': 10, 'unit_price_cents': 2_000}],
+    )
+
+    result = await async_session.execute(
+        sa_select(Operation).where(Operation.type == OperationType.SUPPLY)
+    )
+    supply_op = result.scalars().first()
+
+    # Сторно поставки
+    storno_op = await service.storno(
+        async_session, game_id=game.id, original_operation_id=supply_op.id
+    )
+
+    # Пытаемся сделать сторно STORNO
+    with pytest.raises(Exception) as exc_info:
+        await service.storno(async_session, game_id=game.id, original_operation_id=storno_op.id)
+
+    assert exc_info.value.code == 'INVALID_STORNO_TARGET'
+
+
+@pytest.mark.asyncio
+async def test_storno_wrong_game_rejected(async_session: AsyncSession):
+    """storno: операция из другой игры → ошибка."""
+    service = OperationService()
+
+    # Создаём вторую игру вручную
+    from sqlalchemy import select as sa_select
+
+    from app.config.loader import load_living_cost
+    from app.db.models import Game, Operation, OwnerAccount, Product, Store
+
+    living_cost = load_living_cost()
+
+    game2 = Game(
+        day=1,
+        living_cost_cents=living_cost.living_cost_cents,
+        living_cost_interval_days=living_cost.interval_days,
+    )
+    async_session.add(game2)
+    await async_session.flush()
+
+    store2 = Store(game_id=game2.id, name='Другая точка', cash_cents=0)
+    async_session.add(store2)
+    await async_session.flush()
+
+    product2 = Product(
+        game_id=game2.id,
+        code='TEST-PROD-2',
+        name='Товар 2',
+        category='Еда',
+        base_buy_price_cents=2000,
+        base_sell_price_cents=3000,
+    )
+    async_session.add(product2)
+    await async_session.flush()
+
+    owner2 = OwnerAccount(game_id=game2.id, balance_cents=0)
+    async_session.add(owner2)
+    await async_session.flush()
+
+    await async_session.commit()
+
+    # Вносим капитал и поставляем во второй игре
+    await service.capital_in(
+        async_session, game_id=game2.id, store_id=store2.id, amount_cents=20_000
+    )
+    await service.supply(
+        async_session,
+        game_id=game2.id,
+        store_id=store2.id,
+        lines=[{'product_id': product2.id, 'qty': 10, 'unit_price_cents': 2_000}],
+    )
+
+    result = await async_session.execute(
+        sa_select(Operation).where(Operation.type == OperationType.SUPPLY)
+    )
+    supply_op2 = result.scalars().first()
+
+    # Пытаемся сторно из первой игры (game_id=1)
+    with pytest.raises(Exception) as exc_info:
+        await service.storno(async_session, game_id=1, original_operation_id=supply_op2.id)
+
+    assert exc_info.value.code == 'OPERATION_NOT_IN_GAME'

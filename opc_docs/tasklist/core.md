@@ -53,15 +53,15 @@
   - **Ссылки:** `opc_docs/plan/core.md` — Таблица операций
   - **Acceptance:** Метод `service.investment(session, game_id, from_store_amount, from_owner_amount)`: store.cash_cents − from_store_amount, owner.balance_cents − from_owner_amount. Валидирует: сумма ≥ 1, каждое слагаемое ≥ 0, не оба 0, балансы достаточны. Unit-тест: oba в пределах + одно превышает → ошибка.
 
-- [ ] **11. Operation: transfer между магазинами**
+- [x] **11. Operation: transfer между магазинами** (завершена, ruff чист, все 30 тестов проходят)
   - **Ссылки:** `opc_docs/plan/core.md` — Таблица операций
   - **Acceptance:** Метод `service.transfer(session, game_id, store_id, dest_store_id, lines)` принимает список (product_id, qty) для перемещения. Создает две пары строк: источник qty_delta(−), value_delta(−) (на основе current avg buy price), назначение qty_delta(+), value_delta(+). Валидирует: остаток источника ≥ qty, вместимость назначения. Обновляет оба StoreProduct кэша. Unit-тест: успешный transfer + попытка списать больше, чем есть → ошибка.
 
-- [ ] **12. Operation: internal_transfer**
+- [x] **12. Operation: internal_transfer** (завершена, ruff чист, все 39 тестов проходят)
   - **Ссылки:** `opc_docs/plan/core.md` — Таблица операций
   - **Acceptance:** Метод `service.internal_transfer(session, game_id, store_id, amount, dest_store_id)`: store.cash_cents − amount, counterparty_store.cash_cents + amount. Валидирует: store.cash_cents ≥ amount, store_id ≠ dest_store_id. Нет строк OperationLine (только заголовок). Unit-тест: успешный internal_transfer + попытка при недостатке cash → ошибка + source === dest → ошибка.
 
-- [ ] **13. Operation: storno (отмена операции)**
+- [x] **13. Operation: storno (отмена операции)** (завершена, ruff чист, все 39 тестов проходят)
   - **Ссылки:** `opc_docs/plan/core.md` — Таблица операций
   - **Acceptance:** Метод `service.storno(session, game_id, original_operation_id)` валидирует: оригинал существует, принадлежит той же игре, не был сторонирован ранее (reversed_op_id IS NULL). Создает镜像 Operation с обратными дельтами (store_cash_delta opposite, owner_delta opposite, строки с противоположными qty_delta/value_delta/cogs_cents). Маркирует reversed_op_id на оригинале. Результат: после storno все кэши вернулись к состоянию до оригинала. Unit-тест: storno полного цикла (supply→storno → invariants=0).
 

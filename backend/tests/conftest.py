@@ -55,6 +55,11 @@ async def async_session():
             session.add(store)
             await session.flush()
 
+            # Второй магазин для transfer тестов
+            store2 = Store(game_id=game.id, name='Тестовая точка 2', cash_cents=0)
+            session.add(store2)
+            await session.flush()
+
             product = Product(
                 game_id=game.id,
                 code='TEST-PROD-1',

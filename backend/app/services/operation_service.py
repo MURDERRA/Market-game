@@ -9,6 +9,7 @@ from __future__ import annotations
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, NamedTuple
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import (
@@ -25,6 +26,7 @@ from app.db.models import (
     StoreProduct,
 )
 from app.domain.errors import (
+    AlreadyStornoedError,
     DomainError,
     DuplicateLineError,
     GameNotFoundError,
@@ -32,6 +34,9 @@ from app.domain.errors import (
     InsufficientStockError,
     InsufficientStoreCashError,
     InvalidAmountError,
+    InvalidStornoTargetError,
+    NegativeResultError,
+    OperationNotFoundError,
     ProductNotFoundError,
     StoreNotFoundError,
     StoreProductNotFoundError,
@@ -58,30 +63,38 @@ class OperationService:
     def _validate_amount(amount: Any, field_name: str = 'amount') -> int:
         """Валидирует денежную сумму: int (не bool), в диапазоне int64, >= 1 копейка."""
         if isinstance(amount, bool):
-            raise InvalidAmountError(amount, f'{field_name}: bool не является допустимой суммой')
+            raise InvalidAmountError(
+                amount, f'{field_name}: bool не является допустимой суммой')
         if not isinstance(amount, int):
             raise InvalidAmountError(
-                amount, f'{field_name}: должно быть int, получен {type(amount).__name__}'
+                amount,
+                f'{field_name}: должно быть int, получен {type(amount).__name__}'
             )
         if amount < 1:
-            raise InvalidAmountError(amount, f'{field_name}: должно быть >= 1 копейка')
+            raise InvalidAmountError(
+                amount, f'{field_name}: должно быть >= 1 копейка')
         if amount > INT64_MAX:
-            raise InvalidAmountError(amount, f'{field_name}: превышает int64 max')
+            raise InvalidAmountError(amount,
+                                     f'{field_name}: превышает int64 max')
         return amount
 
     @staticmethod
-    def _validate_nonnegative_amount(amount: Any, field_name: str = 'amount') -> int:
+    def _validate_nonnegative_amount(amount: Any,
+                                     field_name: str = 'amount') -> int:
         """Валидирует неотрицательную сумму: int (не bool), в диапазоне int64, >= 0."""
         if isinstance(amount, bool):
-            raise InvalidAmountError(amount, f'{field_name}: bool не является допустимой суммой')
+            raise InvalidAmountError(
+                amount, f'{field_name}: bool не является допустимой суммой')
         if not isinstance(amount, int):
             raise InvalidAmountError(
-                amount, f'{field_name}: должно быть int, получен {type(amount).__name__}'
+                amount,
+                f'{field_name}: должно быть int, получен {type(amount).__name__}'
             )
         if amount < 0:
             raise InvalidAmountError(amount, f'{field_name}: должно быть >= 0')
         if amount > INT64_MAX:
-            raise InvalidAmountError(amount, f'{field_name}: превышает int64 max')
+            raise InvalidAmountError(amount,
+                                     f'{field_name}: превышает int64 max')
         return amount
 
     @staticmethod
@@ -89,8 +102,12 @@ class OperationService:
         session: AsyncSession,
         game_id: int,
         store_id: int | None,
-    ) -> tuple[Game, OwnerAccount, Store | None]:
-        """Загружает агрегаты в детерминированном порядке (защита от взаимных блокировок)."""
+        counterparty_store_id: int | None = None,
+    ) -> tuple[Game, OwnerAccount, Store | None, Store | None]:
+        """Загружает агрегаты в детерминированном порядке (защита от взаимных блокировок).
+
+        Для INTERNAL_TRANSFER также загружает counterparty store.
+        """
         game = await session.get(Game, game_id)
         if game is None:
             raise GameNotFoundError(game_id)
@@ -113,10 +130,31 @@ class OperationService:
                 raise DomainError(
                     code='STORE_NOT_IN_GAME',
                     message=f'Точка {store_id} не принадлежит игре {game_id}',
-                    details={'store_id': store_id, 'game_id': game_id},
+                    details={
+                        'store_id': store_id,
+                        'game_id': game_id
+                    },
                 )
 
-        return game, owner, store
+        counterparty_store: Store | None = None
+        if counterparty_store_id is not None:
+            counterparty_store = await session.get(Store,
+                                                   counterparty_store_id)
+            if counterparty_store is None:
+                raise StoreNotFoundError(counterparty_store_id)
+            if counterparty_store.game_id != game_id:
+                raise DomainError(
+                    code='STORE_NOT_IN_GAME',
+                    message=
+                    (f'Точка-контрагент {counterparty_store_id} не принадлежит игре {game_id}'
+                     ),
+                    details={
+                        'store_id': counterparty_store_id,
+                        'game_id': game_id
+                    },
+                )
+
+        return game, owner, store, counterparty_store
 
     @staticmethod
     async def _load_store_product(
@@ -132,8 +170,7 @@ class OperationService:
             select(StoreProduct).where(
                 StoreProduct.store_id == store_id,
                 StoreProduct.product_id == product_id,
-            )
-        )
+            ))
         sp = result.scalar_one_or_none()
         if sp is None:
             raise StoreProductNotFoundError(store_id, product_id)
@@ -255,6 +292,7 @@ class OperationService:
         store_amount_cents: int | None = None,
         owner_amount_cents: int | None = None,
         lines: list[dict[str, Any]] | None = None,
+        dest_store_id: int | None = None,
         counterparty_store_id: int | None = None,
         counterparty_cash_delta_cents: int | None = None,
         comment: str | None = None,
@@ -266,7 +304,8 @@ class OperationService:
         Вызывающий отвечает за коммит/откат транзакции. Сервис только флашит.
         """
         # 1. Загрузка агрегатов
-        game, owner, store = await self._load_aggregates(session, game_id, store_id)
+        game, owner, store, counterparty_store = await self._load_aggregates(
+            session, game_id, store_id, counterparty_store_id)
 
         # 2. Валидация сумм операции (если заданы)
         validated_amount: int | None = None
@@ -274,15 +313,14 @@ class OperationService:
         validated_owner_amount: int | None = None
 
         if amount_cents is not None:
-            validated_amount = self._validate_amount(amount_cents, 'amount_cents')
+            validated_amount = self._validate_amount(amount_cents,
+                                                     'amount_cents')
         if store_amount_cents is not None:
             validated_store_amount = self._validate_nonnegative_amount(
-                store_amount_cents, 'store_amount_cents'
-            )
+                store_amount_cents, 'store_amount_cents')
         if owner_amount_cents is not None:
             validated_owner_amount = self._validate_nonnegative_amount(
-                owner_amount_cents, 'owner_amount_cents'
-            )
+                owner_amount_cents, 'owner_amount_cents')
 
         # 3. Валидация строк (если заданы)
         validated_lines: list[dict[str, Any]] = []
@@ -290,32 +328,29 @@ class OperationService:
             seen_pairs: set[tuple[int, int]] = set()
             for line in lines:
                 product_id = line['product_id']
-                qty = self._validate_amount(line['qty'], f'lines[{product_id}].qty')
+                qty = self._validate_amount(line['qty'],
+                                            f'lines[{product_id}].qty')
                 unit_price = self._validate_nonnegative_amount(
-                    line.get('unit_price_cents', 0), f'lines[{product_id}].unit_price_cents'
-                )
+                    line.get('unit_price_cents', 0),
+                    f'lines[{product_id}].unit_price_cents')
                 pair = (store_id or 0, product_id)
                 if pair in seen_pairs:
                     raise DuplicateLineError(pair[0], pair[1])
                 seen_pairs.add(pair)
-                validated_lines.append(
-                    {
-                        'product_id': product_id,
-                        'qty': qty,
-                        'unit_price_cents': unit_price,
-                    }
-                )
+                validated_lines.append({
+                    'product_id': product_id,
+                    'qty': qty,
+                    'unit_price_cents': unit_price,
+                })
 
         # 4. Расчёт дельт и снимков строк (для типов с линиями: SUPPLY, SALE, TRANSFER)
         day = game.day
         store_cash_delta_cents = 0
         owner_delta_cents = 0
 
-        any_amount = (
-            validated_amount is not None
-            or validated_store_amount is not None
-            or validated_owner_amount is not None
-        )
+        any_amount = (validated_amount is not None
+                      or validated_store_amount is not None
+                      or validated_owner_amount is not None)
         if any_amount:
             if op_type == OperationType.CAPITAL_IN:
                 store_cash_delta_cents = validated_amount
@@ -340,34 +375,73 @@ class OperationService:
                     store_cash_delta_cents = -validated_amount
             elif op_type == OperationType.INTERNAL_TRANSFER:
                 store_cash_delta_cents = -validated_amount
+            elif op_type == OperationType.TRANSFER:
+                # Без денег, только перемещение товаров
+                store_cash_delta_cents = 0
+                owner_delta_cents = 0
             elif op_type == OperationType.PERSONAL_EXPENSE:
                 owner_delta_cents = -validated_amount
 
         # Валидация OWNER_INVESTMENT: не оба 0, баланс владельца достаточен
         if op_type == OperationType.OWNER_INVESTMENT:
-            if (validated_store_amount or 0) == 0 and (validated_owner_amount or 0) == 0:
+            if (validated_store_amount or 0) == 0 and (validated_owner_amount
+                                                       or 0) == 0:
                 raise InvalidAmountError(
-                    0, 'owner_investment: хотя бы одна из сумм должна быть >= 1 копейки'
+                    0,
+                    'owner_investment: хотя бы одна из сумм должна быть >= 1 копейки'
                 )
             if validated_owner_amount is not None and owner.balance_cents < validated_owner_amount:
-                raise InsufficientOwnerBalanceError(validated_owner_amount, owner.balance_cents)
+                raise InsufficientOwnerBalanceError(validated_owner_amount,
+                                                    owner.balance_cents)
 
         # Валидация INVESTMENT: не оба 0, обе суммы >= 0, балансы достаточны
         if op_type == OperationType.INVESTMENT:
-            if (validated_store_amount or 0) == 0 and (validated_owner_amount or 0) == 0:
+            if (validated_store_amount or 0) == 0 and (validated_owner_amount
+                                                       or 0) == 0:
                 raise InvalidAmountError(
-                    0, 'investment: хотя бы одна из сумм должна быть >= 1 копейки'
+                    0,
+                    'investment: хотя бы одна из сумм должна быть >= 1 копейки'
                 )
-            if (validated_store_amount or 0) < 0 or (validated_owner_amount or 0) < 0:
-                raise InvalidAmountError(0, 'investment: суммы не могут быть отрицательными')
+            if (validated_store_amount or 0) < 0 or (validated_owner_amount
+                                                     or 0) < 0:
+                raise InvalidAmountError(
+                    0, 'investment: суммы не могут быть отрицательными')
             if validated_store_amount is not None and store.cash_cents < validated_store_amount:
-                raise InsufficientStoreCashError(store.id, validated_store_amount, store.cash_cents)
+                raise InsufficientStoreCashError(store.id,
+                                                 validated_store_amount,
+                                                 store.cash_cents)
             if validated_owner_amount is not None and owner.balance_cents < validated_owner_amount:
-                raise InsufficientOwnerBalanceError(validated_owner_amount, owner.balance_cents)
+                raise InsufficientOwnerBalanceError(validated_owner_amount,
+                                                    owner.balance_cents)
+
+        # Валидация TRANSFER: dest_store_id обязателен и не равен store_id
+        if op_type == OperationType.TRANSFER:
+            if dest_store_id is None:
+                raise InvalidAmountError(0,
+                                         'transfer: dest_store_id обязателен')
+            if dest_store_id == store_id:
+                raise InvalidAmountError(
+                    0,
+                    'transfer: dest_store_id не может совпадать с исходным store_id'
+                )
+
+        # Валидация INTERNAL_TRANSFER: dest_store_id обязателен и не равен store_id
+        if op_type == OperationType.INTERNAL_TRANSFER:
+            if counterparty_store_id is None:
+                raise InvalidAmountError(
+                    0, 'internal_transfer: dest_store_id обязателен')
+            if counterparty_store_id == store_id:
+                raise InvalidAmountError(
+                    0,
+                    'internal_transfer: dest_store_id не может совпадать с исходным store_id'
+                )
+            # counterparty_store уже загружен в _load_aggregates и проверен на принадлежность игре
 
         # Загружаем/создаём StoreProduct для каждой строки (только для типов с линиями)
-        store_products: dict[int, StoreProduct] = {}  # product_id -> StoreProduct
-        total_cents_by_product: dict[int, int] = {}  # product_id -> total_cents
+        store_products: dict[int,
+                             StoreProduct] = {}  # product_id -> StoreProduct
+        total_cents_by_product: dict[int,
+                                     int] = {}  # product_id -> total_cents
 
         if validated_lines:
             from sqlalchemy import select
@@ -385,8 +459,12 @@ class OperationService:
                 if product.game_id != game_id:
                     raise DomainError(
                         code='PRODUCT_NOT_IN_GAME',
-                        message=f'Товар {product_id} не pertenece к игре {game_id}',
-                        details={'product_id': product_id, 'game_id': game_id},
+                        message=
+                        f'Товар {product_id} не pertenece к игре {game_id}',
+                        details={
+                            'product_id': product_id,
+                            'game_id': game_id
+                        },
                     )
 
                 # Загружаем StoreProduct (для SALE/TRANSFER источник — ошибка если нет)
@@ -394,8 +472,7 @@ class OperationService:
                     select(StoreProduct).where(
                         StoreProduct.store_id == store_id,
                         StoreProduct.product_id == product_id,
-                    )
-                )
+                    ))
                 sp_obj = sp.scalar_one_or_none()
                 if sp_obj is None:
                     if op_type == OperationType.SUPPLY:
@@ -417,7 +494,14 @@ class OperationService:
                 # Для SALE: валидируем остаток (нельзя продать больше, чем есть)
                 if op_type == OperationType.SALE:
                     if sp_obj.quantity < qty:
-                        raise InsufficientStockError(store_id, product_id, qty, sp_obj.quantity)
+                        raise InsufficientStockError(store_id, product_id, qty,
+                                                     sp_obj.quantity)
+
+                # Для TRANSFER: валидируем остаток источника
+                if op_type == OperationType.TRANSFER:
+                    if sp_obj.quantity < qty:
+                        raise InsufficientStockError(store_id, product_id, qty,
+                                                     sp_obj.quantity)
 
             # Для SUPPLY: cash_delta = -сумма всех total_cents
             if op_type == OperationType.SUPPLY:
@@ -427,16 +511,18 @@ class OperationService:
             if op_type == OperationType.SALE:
                 store_cash_delta_cents = sum(total_cents_by_product.values())
 
-        store_cash_after_cents = (store.cash_cents if store else 0) + store_cash_delta_cents
+        store_cash_after_cents = (store.cash_cents
+                                  if store else 0) + store_cash_delta_cents
         owner_cash_after_cents = owner.balance_cents + owner_delta_cents
 
         # 5. Проверки целостности (базовые)
         if store is not None and store_cash_after_cents < 0:
-            raise InsufficientStoreCashError(
-                store.id, abs(store_cash_delta_cents), store.cash_cents
-            )
+            raise InsufficientStoreCashError(store.id,
+                                             abs(store_cash_delta_cents),
+                                             store.cash_cents)
         if owner_cash_after_cents < INT64_MIN:
-            raise InsufficientOwnerBalanceError(abs(owner_delta_cents), owner.balance_cents)
+            raise InsufficientOwnerBalanceError(abs(owner_delta_cents),
+                                                owner.balance_cents)
 
         # 6. Запись в журнал
         op = await self._write_operation(
@@ -488,11 +574,174 @@ class OperationService:
                 day=day,
             )
 
+        # Counterparty store для INTERNAL_TRANSFER: обновляем кэш и пишем CacheAudit
+        if op_type == OperationType.INTERNAL_TRANSFER and counterparty_store is not None:
+            counterparty_cash_before = counterparty_store.cash_cents
+            counterparty_store.cash_cents += counterparty_cash_delta_cents or 0
+            await self._write_cache_audit(
+                session,
+                operation_id=op.id,
+                game_id=game_id,
+                store_id=counterparty_store.id,
+                product_id=None,
+                entity=CacheAuditEntity.STORE_CASH,
+                before_cents=counterparty_cash_before,
+                delta_cents=counterparty_cash_delta_cents or 0,
+                after_cents=counterparty_store.cash_cents,
+                day=day,
+            )
+
         # 7. Строки операции (для типов с линиями)
         if validated_lines and store_products:
             for line in validated_lines:
                 product_id = line['product_id']
                 qty = line['qty']
+
+                # Специальная обработка TRANSFER: два store_id, без unit_price
+                if op_type == OperationType.TRANSFER:
+                    # Источник: уже загружен в store_products[product_id]
+                    sp_source = store_products[product_id]
+
+                    # Рассчитываем value_delta на основе средней цены закупки источника
+                    # avg_buy_price = inventory_value_cents / quantity
+                    # value_delta = round_half_up(avg_buy_price * qty)
+                    if sp_source.quantity == 0:
+                        # Не должно происходить (валидация выше), но на всякий случай
+                        value_delta_cents = 0
+                    else:
+                        value_delta_cents = self._round_half_up(
+                            Decimal(sp_source.inventory_value_cents) *
+                            Decimal(qty) / Decimal(sp_source.quantity))
+
+                    # Назначение: загружаем/создаём StoreProduct для dest_store_id
+                    from sqlalchemy import select
+
+                    sp_dest_query = await session.execute(
+                        select(StoreProduct).where(
+                            StoreProduct.store_id == dest_store_id,
+                            StoreProduct.product_id == product_id,
+                        ))
+                    sp_dest = sp_dest_query.scalar_one_or_none()
+                    if sp_dest is None:
+                        # Создаём новую запись с нулями
+                        sp_dest = StoreProduct(
+                            store_id=dest_store_id,
+                            product_id=product_id,
+                            quantity=0,
+                            inventory_value_cents=0,
+                        )
+                        session.add(sp_dest)
+                        await session.flush()
+
+                    # Снимки для источника
+                    qty_before_source = sp_source.quantity
+                    value_before_source = sp_source.inventory_value_cents
+
+                    # Снимки для назначения
+                    qty_before_dest = sp_dest.quantity
+                    value_before_dest = sp_dest.inventory_value_cents
+
+                    # Применяем изменения: источник минус, назначение плюс
+                    sp_source.quantity -= qty
+                    sp_source.inventory_value_cents -= value_delta_cents
+
+                    sp_dest.quantity += qty
+                    sp_dest.inventory_value_cents += value_delta_cents
+
+                    qty_after_source = sp_source.quantity
+                    value_after_source = sp_source.inventory_value_cents
+
+                    qty_after_dest = sp_dest.quantity
+                    value_after_dest = sp_dest.inventory_value_cents
+
+                    # Записываем ДВЕ строки операции
+                    # 1. Источник
+                    await self._write_operation_line(
+                        session,
+                        operation_id=op.id,
+                        store_id=store_id,
+                        product_id=product_id,
+                        store_product_id=sp_source.id,
+                        qty_delta=-qty,
+                        unit_price_cents=0,
+                        total_cents=0,
+                        cogs_cents=0,
+                        value_delta_cents=-value_delta_cents,
+                        qty_after=qty_after_source,
+                        inventory_value_after_cents=value_after_source,
+                    )
+
+                    # 2. Назначение
+                    await self._write_operation_line(
+                        session,
+                        operation_id=op.id,
+                        store_id=dest_store_id,
+                        product_id=product_id,
+                        store_product_id=sp_dest.id,
+                        qty_delta=qty,
+                        unit_price_cents=0,
+                        total_cents=0,
+                        cogs_cents=0,
+                        value_delta_cents=value_delta_cents,
+                        qty_after=qty_after_dest,
+                        inventory_value_after_cents=value_after_dest,
+                    )
+
+                    # CacheAudit для источника (STOCK и INVENTORY_VALUE)
+                    await self._write_cache_audit(
+                        session,
+                        operation_id=op.id,
+                        game_id=game_id,
+                        store_id=store_id,
+                        product_id=product_id,
+                        entity=CacheAuditEntity.STOCK,
+                        before_cents=qty_before_source,
+                        delta_cents=-qty,
+                        after_cents=qty_after_source,
+                        day=day,
+                    )
+                    await self._write_cache_audit(
+                        session,
+                        operation_id=op.id,
+                        game_id=game_id,
+                        store_id=store_id,
+                        product_id=product_id,
+                        entity=CacheAuditEntity.INVENTORY_VALUE,
+                        before_cents=value_before_source,
+                        delta_cents=-value_delta_cents,
+                        after_cents=value_after_source,
+                        day=day,
+                    )
+
+                    # CacheAudit для назначения (STOCK и INVENTORY_VALUE)
+                    await self._write_cache_audit(
+                        session,
+                        operation_id=op.id,
+                        game_id=game_id,
+                        store_id=dest_store_id,
+                        product_id=product_id,
+                        entity=CacheAuditEntity.STOCK,
+                        before_cents=qty_before_dest,
+                        delta_cents=qty,
+                        after_cents=qty_after_dest,
+                        day=day,
+                    )
+                    await self._write_cache_audit(
+                        session,
+                        operation_id=op.id,
+                        game_id=game_id,
+                        store_id=dest_store_id,
+                        product_id=product_id,
+                        entity=CacheAuditEntity.INVENTORY_VALUE,
+                        before_cents=value_before_dest,
+                        delta_cents=value_delta_cents,
+                        after_cents=value_after_dest,
+                        day=day,
+                    )
+
+                    continue  # пропускаем общую логику SUPPLY/SALE
+
+                # Для SUPPLY/SALE: unit_price и total_cents
                 unit_price = line['unit_price_cents']
                 total_cents = total_cents_by_product[product_id]
                 sp_obj = store_products[product_id]
@@ -520,8 +769,8 @@ class OperationService:
                     else:
                         # Средневзвешенная себестоимость: round_half_up(value × qty / stock)
                         cogs_cents = self._round_half_up(
-                            Decimal(value_before_sale) * Decimal(qty) / Decimal(qty_before_sale)
-                        )
+                            Decimal(value_before_sale) * Decimal(qty) /
+                            Decimal(qty_before_sale))
                     sp_obj.quantity -= qty
                     sp_obj.inventory_value_cents -= cogs_cents
                     qty_delta = -qty
@@ -742,7 +991,8 @@ class OperationService:
         - пора, суммарно не хватает, allow_debt=False → blocked с полной нехваткой
         """
         # 1. Загружаем агрегаты
-        game, owner, store = await self._load_aggregates(session, game_id, store_id)
+        game, owner, store, _ = await self._load_aggregates(
+            session, game_id, store_id)
 
         # 2. Due-расчёт living cost
         last_day = game.last_living_cost_day or 0
@@ -866,13 +1116,17 @@ class OperationService:
         comment: str | None = None,
         source: OperationSource = OperationSource.MANUAL,
     ) -> Operation:
-        """Переместить товар между точками."""
+        """Переместить товар между точками.
+
+        lines: список словарей с product_id и qty (unit_price не нужен для transfer).
+        """
         return await self.execute_op(
             session,
             game_id,
             store_id,
             OperationType.TRANSFER,
             lines=lines,
+            dest_store_id=dest_store_id,
             comment=comment,
             source=source,
         )
@@ -910,5 +1164,242 @@ class OperationService:
         comment: str | None = None,
         source: OperationSource = OperationSource.MANUAL,
     ) -> Operation:
-        """Отменить операцию (зеркальная запись)."""
-        raise NotImplementedError('storno будет реализовано в задаче #13')
+        """Отменить операцию (зеркальная запись).
+
+        Создаёт операцию STORNO с обратными дельтами, откатывает кэши,
+        пишет CacheAudit и помечает original.reversed_op_id.
+        """
+
+        # 1. Загружаем оригинальную операцию
+        original = await session.get(Operation, original_operation_id)
+        if original is None:
+            raise OperationNotFoundError(original_operation_id)
+        if original.game_id != game_id:
+            raise DomainError(
+                code='OPERATION_NOT_IN_GAME',
+                message=
+                f'Операция {original_operation_id} не принадлежит игре {game_id}',
+                details={
+                    'operation_id': original_operation_id,
+                    'game_id': game_id
+                },
+            )
+        if original.reversed_op_id is not None:
+            raise AlreadyStornoedError(original_operation_id)
+        if original.type == OperationType.STORNO:
+            raise InvalidStornoTargetError(
+                original_operation_id,
+                'нельзя сделать сторно над операцией STORNO',
+            )
+
+        # 2. Загружаем строки оригинала
+        lines_result = await session.execute(
+            select(OperationLine).where(
+                OperationLine.operation_id == original.id))
+        original_lines = lines_result.scalars().all()
+
+        # 3. Загружаем агрегаты (нужны для обновления кэшей)
+        # Используем store_id из оригинала; для INTERNAL_TRANSFER также counterparty_store_id
+        store_id = original.store_id
+        counterparty_store_id = original.counterparty_store_id
+        game, owner, store, counterparty_store = await self._load_aggregates(
+            session, game_id, store_id, counterparty_store_id)
+
+        day = game.day
+
+        # 4. Вычисляем обратные дельты для заголовка
+        store_cash_delta_cents = -original.store_cash_delta_cents
+        owner_delta_cents = -original.owner_delta_cents
+        counterparty_cash_delta_cents = (
+            -original.counterparty_cash_delta_cents
+            if original.counterparty_cash_delta_cents is not None else None)
+
+        store_cash_after_cents = (store.cash_cents
+                                  if store else 0) + store_cash_delta_cents
+        owner_cash_after_cents = owner.balance_cents + owner_delta_cents
+
+        # Проверки целостности
+        if store is not None and store_cash_after_cents < 0:
+            raise NegativeResultError(
+                'store_cash',
+                store.id,
+                store_cash_after_cents,
+                f'Сторно привело бы к отрицательной кассе: {store_cash_after_cents}',
+            )
+        if owner_cash_after_cents < INT64_MIN:
+            raise NegativeResultError(
+                'owner_balance',
+                owner.id,
+                owner_cash_after_cents,
+                'Сторно привело бы к недопустимому балансу владельца',
+            )
+
+        # 5. Записываем операцию STORNO
+        storno_op = await self._write_operation(
+            session,
+            game_id=game_id,
+            day=day,
+            op_type=OperationType.STORNO,
+            store_id=store_id,
+            counterparty_store_id=counterparty_store_id,
+            counterparty_cash_delta_cents=counterparty_cash_delta_cents,
+            store_cash_delta_cents=store_cash_delta_cents,
+            store_cash_after_cents=store_cash_after_cents,
+            owner_delta_cents=owner_delta_cents,
+            owner_cash_after_cents=owner_cash_after_cents,
+            comment=comment or f'Сторно операции {original.id}',
+            source=source,
+        )
+
+        # 6. Обновляем кэши и пишем CacheAudit для заголовка
+        if store is not None:
+            store_cash_before = store.cash_cents
+            store.cash_cents = store_cash_after_cents
+            if store_cash_delta_cents != 0:
+                await self._write_cache_audit(
+                    session,
+                    operation_id=storno_op.id,
+                    game_id=game_id,
+                    store_id=store_id,
+                    product_id=None,
+                    entity=CacheAuditEntity.STORE_CASH,
+                    before_cents=store_cash_before,
+                    delta_cents=store_cash_delta_cents,
+                    after_cents=store.cash_cents,
+                    day=day,
+                )
+
+        if owner_delta_cents != 0:
+            owner_balance_before = owner.balance_cents
+            owner.balance_cents = owner_cash_after_cents
+            await self._write_cache_audit(
+                session,
+                operation_id=storno_op.id,
+                game_id=game_id,
+                store_id=None,
+                product_id=None,
+                entity=CacheAuditEntity.OWNER_BALANCE,
+                before_cents=owner_balance_before,
+                delta_cents=owner_delta_cents,
+                after_cents=owner.balance_cents,
+                day=day,
+            )
+
+        if counterparty_store is not None and counterparty_cash_delta_cents is not None:
+            counterparty_cash_before = counterparty_store.cash_cents
+            counterparty_store.cash_cents += counterparty_cash_delta_cents
+            await self._write_cache_audit(
+                session,
+                operation_id=storno_op.id,
+                game_id=game_id,
+                store_id=counterparty_store.id,
+                product_id=None,
+                entity=CacheAuditEntity.STORE_CASH,
+                before_cents=counterparty_cash_before,
+                delta_cents=counterparty_cash_delta_cents,
+                after_cents=counterparty_store.cash_cents,
+                day=day,
+            )
+
+        # 7. Записываем зеркальные строки и обновляем StoreProduct кэши
+        if original_lines:
+            for orig_line in original_lines:
+                # Находим StoreProduct для этой строки
+                sp_query = await session.execute(
+                    select(StoreProduct).where(
+                        StoreProduct.store_id == orig_line.store_id,
+                        StoreProduct.product_id == orig_line.product_id,
+                    ))
+                sp_obj = sp_query.scalar_one_or_none()
+                if sp_obj is None:
+                    # Если StoreProduct нет (не должно произойти для валидных операций),
+                    # создаём его с нулями
+                    sp_obj = StoreProduct(
+                        store_id=orig_line.store_id,
+                        product_id=orig_line.product_id,
+                        quantity=0,
+                        inventory_value_cents=0,
+                    )
+                    session.add(sp_obj)
+                    await session.flush()
+
+                # Обратные дельты для строки
+                qty_delta = -orig_line.qty_delta
+                value_delta_cents = -orig_line.value_delta_cents
+                cogs_cents = -orig_line.cogs_cents
+
+                # Обновляем StoreProduct
+                qty_before = sp_obj.quantity
+                value_before = sp_obj.inventory_value_cents
+
+                sp_obj.quantity += qty_delta
+                sp_obj.inventory_value_cents += value_delta_cents
+
+                qty_after = sp_obj.quantity
+                value_after = sp_obj.inventory_value_cents
+
+                # Проверки неотрицательности
+                if qty_after < 0:
+                    raise NegativeResultError(
+                        'stock',
+                        f'{sp_obj.store_id}:{sp_obj.product_id}',
+                        qty_after,
+                        'Сторно привело бы к отрицательному остатку',
+                    )
+                if value_after < 0:
+                    raise NegativeResultError(
+                        'inventory_value',
+                        f'{sp_obj.store_id}:{sp_obj.product_id}',
+                        value_after,
+                        'Сторно привело бы к отрицательной стоимости запаса',
+                    )
+
+                # Записываем зеркальную строку
+                await self._write_operation_line(
+                    session,
+                    operation_id=storno_op.id,
+                    store_id=orig_line.store_id,
+                    product_id=orig_line.product_id,
+                    store_product_id=sp_obj.id,
+                    qty_delta=qty_delta,
+                    unit_price_cents=orig_line.unit_price_cents,
+                    total_cents=-orig_line.total_cents,
+                    cogs_cents=cogs_cents,
+                    value_delta_cents=value_delta_cents,
+                    qty_after=qty_after,
+                    inventory_value_after_cents=value_after,
+                )
+
+                # CacheAudit для STOCK
+                await self._write_cache_audit(
+                    session,
+                    operation_id=storno_op.id,
+                    game_id=game_id,
+                    store_id=orig_line.store_id,
+                    product_id=orig_line.product_id,
+                    entity=CacheAuditEntity.STOCK,
+                    before_cents=qty_before,
+                    delta_cents=qty_delta,
+                    after_cents=qty_after,
+                    day=day,
+                )
+
+                # CacheAudit для INVENTORY_VALUE
+                await self._write_cache_audit(
+                    session,
+                    operation_id=storno_op.id,
+                    game_id=game_id,
+                    store_id=orig_line.store_id,
+                    product_id=orig_line.product_id,
+                    entity=CacheAuditEntity.INVENTORY_VALUE,
+                    before_cents=value_before,
+                    delta_cents=value_delta_cents,
+                    after_cents=value_after,
+                    day=day,
+                )
+
+        # 8. Помечаем оригинал как сторонированный
+        original.reversed_op_id = storno_op.id
+
+        await session.flush()
+        return storno_op
