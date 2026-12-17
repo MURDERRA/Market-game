@@ -74,9 +74,10 @@ ADR: `opc_docs/adr/operation-service-refactor.md`.
   - **Acceptance:** `_plan_owner_investment` сохраняет обе суммы 0 → `InvalidAmountError` (то же сообщение) и owner-нехватку → `InsufficientOwnerBalanceError`. `test_owner_investment_*` (3) зелёные; 39 зелёные; `ruff` чист.
   - **Выполнено 2026-12-17:** Добавлен `_plan_owner_investment` (строки ~683–735), `owner_investment` переведён на load→plan→apply. Все 68 тестов зелёные, ruff чист.
 
-- [ ] **7 (REFACTOR) — `investment`**
+- [x] **7 (REFACTOR) — `investment`**
   - **Ссылки:** план §Компоненты 3, шаг 2; `operation_service.py` 1081–1106, 398–415, 519–525
   - **Acceptance:** `_plan_investment` сохраняет порядок и аргументы ошибок: обе 0 → `InvalidAmountError`; отрицательные → `InvalidAmountError`; store-нехватка → `InsufficientStoreCashError`; owner-нехватка → `InsufficientOwnerBalanceError`. `test_investment_*` (4) зелёные; 39 зелёные; `ruff` чист.
+  - **Выполнено 2026-12-17:** Добавлен `_plan_investment` (строки ~736–800), `investment` переведён на load→plan→apply. Все 68 тестов зелёные, ruff чист.
 
 - [ ] **8 (REFACTOR) — `personal_expense` (due-контур + `_plan_personal_expense`)**
   - **Ссылки:** план §Компоненты 3 и 6, шаг 2; `operation_service.py` 972–1079

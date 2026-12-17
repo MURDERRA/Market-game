@@ -726,6 +726,65 @@ class OperationService:
             lines=(),
         )
 
+    @staticmethod
+    def _plan_investment(
+        *,
+        game_id: int,
+        day: int,
+        store_id: int,
+        owner: OwnerAccount,
+        store: Store,
+        from_store_cents: int,
+        from_owner_cents: int,
+        comment: str | None,
+        source: OperationSource,
+    ) -> PostingPlan:
+        """Планирует INVESTMENT: касса -from_store, owner -from_owner, строк нет."""
+        validated_store = OperationService._validate_nonnegative_amount(
+            from_store_cents, 'from_store_cents'
+        )
+        validated_owner = OperationService._validate_nonnegative_amount(
+            from_owner_cents, 'from_owner_cents'
+        )
+
+        # Валидация: не оба 0
+        if validated_store == 0 and validated_owner == 0:
+            raise InvalidAmountError(0, 'investment: хотя бы одна из сумм должна быть >= 1 копейки')
+
+        # Валидация: суммы не отрицательные (уже валидированы _validate_nonnegative_amount,
+        # но сообщение для investment специфичное, поэтому явно проверяем)
+        if from_store_cents < 0 or from_owner_cents < 0:
+            raise InvalidAmountError(0, 'investment: суммы не могут быть отрицательными')
+
+        # Валидация: баланс кассы достаточен
+        if validated_store > 0 and store.cash_cents < validated_store:
+            raise InsufficientStoreCashError(store.id, validated_store, store.cash_cents)
+
+        # Валидация: баланс владельца достаточен
+        if validated_owner > 0 and owner.balance_cents < validated_owner:
+            raise InsufficientOwnerBalanceError(validated_owner, owner.balance_cents)
+
+        store_cash_before = store.cash_cents
+        store_cash_after = store_cash_before - validated_store
+        owner_cash_before = owner.balance_cents
+        owner_cash_after = owner_cash_before - validated_owner
+
+        return PostingPlan(
+            op_type=OperationType.INVESTMENT,
+            game_id=game_id,
+            day=day,
+            store_id=store_id,
+            counterparty_store_id=None,
+            counterparty_cash_delta_cents=None,
+            store_cash_delta_cents=-validated_store,
+            store_cash_after_cents=store_cash_after,
+            owner_delta_cents=-validated_owner,
+            owner_cash_after_cents=owner_cash_after,
+            comment=comment,
+            source=source,
+            lines=(),
+        )
+
     # ======================================================================
     # Исполнитель: единственное место записи для 10 типов (0 ветвлений по op_type)
     # ======================================================================
@@ -1781,15 +1840,28 @@ class OperationService:
         from_store_cents — сумма, списываемая с кассы.
         from_owner_cents — сумма, списываемая с личного счёта владельца.
         """
-        return await self.execute_op(
-            session,
-            game_id,
-            store_id,
-            OperationType.INVESTMENT,
-            store_amount_cents=from_store_cents,
-            owner_amount_cents=from_owner_cents,
+        # Загрузка агрегатов
+        game, owner, store, _ = await self._load_aggregates(session, game_id, store_id, None)
+        # Планирование
+        plan = self._plan_investment(
+            game_id=game_id,
+            day=game.day,
+            store_id=store_id,
+            owner=owner,
+            store=store,
+            from_store_cents=from_store_cents,
+            from_owner_cents=from_owner_cents,
             comment=comment,
             source=source,
+        )
+        # Исполнение
+        return await self._apply_plan(
+            session,
+            plan,
+            game=game,
+            owner=owner,
+            store=store,
+            counterparty_store=None,
         )
 
     async def transfer(
