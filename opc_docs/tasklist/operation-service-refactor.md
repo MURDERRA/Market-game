@@ -59,9 +59,10 @@ ADR: `opc_docs/adr/operation-service-refactor.md`.
     - Порядок `flush` (внутренний в `_write_operation`, финальный) и поля `Operation`/`OperationLine`/`CacheAudit` идентичны прежним.
     - **Выполнено 2026-12-17:** 68 тестов зелёные (4 capital_in + 35 остальных + 29 planners), ruff clean.
 
-- [ ] **4 (REFACTOR) — `withdrawal`**
+- [x] **4 (REFACTOR) — `withdrawal`**
   - **Ссылки:** план §Компоненты 3, шаг 2; `operation_service.py` 924–943
   - **Acceptance:** `_plan_withdrawal` (store −amount, owner +amount, проверка кассы) + обёртка; `test_withdrawal_*` (2) зелёные; 39 тестов зелёные; `ruff` чист; публичная сигнатура не изменена.
+  - **Выполнено 2026-12-17:** Добавлен `_plan_withdrawal` (строки ~596–630), `withdrawal` переведён на load→plan→apply. Все 68 тестов зелёные, ruff чист.
 
 - [ ] **5 (REFACTOR) — `expense` (семантика `allow_overdraft`)**
   - **Ссылки:** план §Компоненты 3, шаг 2; `operation_service.py` 897–922, 370–375 (overdraft)
