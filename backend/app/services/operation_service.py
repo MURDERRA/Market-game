@@ -823,6 +823,53 @@ class OperationService:
             lines=(),
         )
 
+    @staticmethod
+    def _plan_internal_transfer(
+        *,
+        game_id: int,
+        day: int,
+        store_id: int,
+        owner: OwnerAccount,
+        store: Store,
+        amount_cents: int,
+        dest_store_id: int | None,
+        comment: str | None,
+        source: OperationSource,
+    ) -> PostingPlan:
+        """Планирует INTERNAL_TRANSFER: касса -amount, counterparty +amount, строк нет.
+
+        Валидирует: amount >= 1, dest_store_id обязателен и не равен store_id.
+        """
+        validated_amount = OperationService._validate_amount(amount_cents, 'amount_cents')
+
+        if dest_store_id is None:
+            raise InvalidAmountError(0, 'internal_transfer: dest_store_id обязателен')
+        if dest_store_id == store_id:
+            raise InvalidAmountError(
+                0, 'internal_transfer: dest_store_id не может совпадать с исходным store_id'
+            )
+
+        store_cash_before = store.cash_cents
+        if store_cash_before < validated_amount:
+            raise InsufficientStoreCashError(store.id, validated_amount, store_cash_before)
+        store_cash_after = store_cash_before - validated_amount
+
+        return PostingPlan(
+            op_type=OperationType.INTERNAL_TRANSFER,
+            game_id=game_id,
+            day=day,
+            store_id=store_id,
+            counterparty_store_id=dest_store_id,
+            counterparty_cash_delta_cents=validated_amount,
+            store_cash_delta_cents=-validated_amount,
+            store_cash_after_cents=store_cash_after,
+            owner_delta_cents=0,
+            owner_cash_after_cents=owner.balance_cents,
+            comment=comment,
+            source=source,
+            lines=(),
+        )
+
     # ======================================================================
     # Исполнитель: единственное место записи для 10 типов (0 ветвлений по op_type)
     # ======================================================================
@@ -1959,22 +2006,40 @@ class OperationService:
         game_id: int,
         store_id: int,
         amount_cents: int,
-        dest_store_id: int,
+        dest_store_id: int | None = None,
         *,
         comment: str | None = None,
         source: OperationSource = OperationSource.MANUAL,
     ) -> Operation:
-        """Внутренний перевод денег между кассами."""
-        return await self.execute_op(
-            session,
-            game_id,
-            store_id,
-            OperationType.INTERNAL_TRANSFER,
+        """Внутренний перевод денег между кассами.
+
+        dest_store_id сделан optional с default None для валидации в планировщике
+        (тест test_internal_transfer_no_dest_store_rejected вызывает с None).
+        """
+        # Загрузка агрегатов (counterparty_store загружается в _load_aggregates)
+        game, owner, store, counterparty_store = await self._load_aggregates(
+            session, game_id, store_id, dest_store_id
+        )
+        # Планирование
+        plan = self._plan_internal_transfer(
+            game_id=game_id,
+            day=game.day,
+            store_id=store_id,
+            owner=owner,
+            store=store,
             amount_cents=amount_cents,
-            counterparty_store_id=dest_store_id,
-            counterparty_cash_delta_cents=amount_cents,
+            dest_store_id=dest_store_id,
             comment=comment,
             source=source,
+        )
+        # Исполнение
+        return await self._apply_plan(
+            session,
+            plan,
+            game=game,
+            owner=owner,
+            store=store,
+            counterparty_store=counterparty_store,
         )
 
     async def storno(

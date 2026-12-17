@@ -1374,18 +1374,18 @@ async def test_internal_transfer_no_dest_store_rejected(async_session: AsyncSess
     store1 = await async_session.get(Store, 1)
     assert game is not None and store1 is not None
 
-    # Пытаемся вызвать internal_transfer без dest_store_id (через execute_op напрямую)
+    # Пытаемся вызвать internal_transfer без dest_store_id (через публичный метод)
     with pytest.raises(Exception) as exc_info:
-        await service.execute_op(
+        await service.internal_transfer(
             async_session,
             game_id=game.id,
             store_id=store1.id,
-            op_type=OperationType.INTERNAL_TRANSFER,
             amount_cents=1_000,
-            counterparty_store_id=None,  # явно None
+            dest_store_id=None,  # явно None
         )
 
     assert exc_info.value.code == 'INVALID_AMOUNT'
+    assert 'internal_transfer: dest_store_id обязателен' in str(exc_info.value)
 
     # Операция не записана
     from sqlalchemy import select as sa_select

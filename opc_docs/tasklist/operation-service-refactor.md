@@ -87,13 +87,14 @@ ADR: `opc_docs/adr/operation-service-refactor.md`.
     - `test_personal_expense_*` (5) зелёные без изменения ожиданий; 39 зелёные; `ruff` чист; метод ≤120 строк (иначе — чистый решатель due в том же шаге).
     - **Выполнено 2026-12-17:** due-расчёт сохранён инлайн с семантикой `last_living_cost_day or 0` (хелпер `_is_living_cost_due` из спайка None→False не совпадает с текущим поведением при day≥interval — тесты charged ставят last=None+day7); charged/charged_debt через `_plan_personal_expense`→`_apply_plan` + flush после `last_living_cost_day`; 69 тестов зелёных (39+29+1), ruff чист.
 
-- [ ] **9 (REFACTOR) — `internal_transfer` + counterparty-ветка `_apply_plan`**
+- [x] **9 (REFACTOR) — `internal_transfer` + counterparty-ветка `_apply_plan`**
   - **Ссылки:** план §Компоненты 3–4, шаг 3; `operation_service.py` 1134–1156, 429–437, 578–592; тест `test_internal_transfer_no_dest_store_rejected` (строка ~1377)
   - **Acceptance:**
     - `_plan_internal_transfer`: counterparty обязателен и ≠ store (те же сообщения), store −amount, `counterparty_cash_delta_cents=+amount`, проверка кассы источника.
     - Counterparty-эффект в `_apply_plan` применяется по полям плана (не по `op_type`) с CacheAudit STORE_CASH; порядок как в строках 578–592.
     - `test_internal_transfer_*` (4) зелёные; тест `test_internal_transfer_no_dest_store_rejected` переписан с `execute_op` на `internal_transfer(..., dest_store_id=None)` с **тем же** ожидаемым `InvalidAmountError`/сообщением (отклонение только в способе вызова, ADR §2).
     - 39 тестов зелёные; `ruff` чист.
+    - **Выполнено 2026-12-17:** `_plan_internal_transfer` добавлен (строки ~826–870), `internal_transfer` переведён на load→plan→apply, сигнатура чуть изменена (`dest_store_id: int | None = None`), 69 тестов зелёных, ruff чист.
 
 - [ ] **10 (REFACTOR) — `supply` (снимки остатков, virtual zero, создание пар в исполнителе)**
   - **Ссылки:** план §Компоненты 3 и 5, шаг 4; `operation_service.py` 855–874, 446–508, 744–760, 798–822
