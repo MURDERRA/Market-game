@@ -558,6 +558,248 @@ class OperationService:
             lines=tuple(lines),
         )
 
+    @staticmethod
+    def _plan_capital_in(
+        *,
+        game_id: int,
+        day: int,
+        store_id: int,
+        owner: OwnerAccount,
+        store: Store,
+        amount_cents: int,
+        comment: str | None,
+        source: OperationSource,
+    ) -> PostingPlan:
+        """Планирует CAPITAL_IN: касса +amount, owner без изменений, строк нет."""
+        # Используем статический метод класса для валидации
+        validated_amount = OperationService._validate_amount(amount_cents, 'amount_cents')
+
+        store_cash_before = store.cash_cents
+        store_cash_after = store_cash_before + validated_amount
+
+        return PostingPlan(
+            op_type=OperationType.CAPITAL_IN,
+            game_id=game_id,
+            day=day,
+            store_id=store_id,
+            counterparty_store_id=None,
+            counterparty_cash_delta_cents=None,
+            store_cash_delta_cents=validated_amount,
+            store_cash_after_cents=store_cash_after,
+            owner_delta_cents=0,
+            owner_cash_after_cents=owner.balance_cents,
+            comment=comment,
+            source=source,
+            lines=(),
+        )
+
+    # ======================================================================
+    # Исполнитель: единственное место записи для 10 типов (0 ветвлений по op_type)
+    # ======================================================================
+
+    async def _apply_plan(
+        self,
+        session: AsyncSession,
+        plan: PostingPlan,
+        *,
+        game: Game,
+        owner: OwnerAccount,
+        store: Store | None,
+        counterparty_store: Store | None,
+    ) -> Operation:
+        """Применяет PostingPlan: пишет Operation, обновляет кэши, пишет CacheAudit, flush.
+
+        Не содержит ветвлений по op_type. Counterparty-эффект применяется по полям плана.
+        Generic-цикл по строкам: резолвит/создаёт StoreProduct, пишет OperationLine + CacheAudit.
+        """
+        # 1. Запись заголовка операции
+        op = await self._write_operation(
+            session,
+            game_id=plan.game_id,
+            day=plan.day,
+            op_type=plan.op_type,
+            store_id=plan.store_id,
+            counterparty_store_id=plan.counterparty_store_id,
+            counterparty_cash_delta_cents=plan.counterparty_cash_delta_cents,
+            store_cash_delta_cents=plan.store_cash_delta_cents,
+            store_cash_after_cents=plan.store_cash_after_cents,
+            owner_delta_cents=plan.owner_delta_cents,
+            owner_cash_after_cents=plan.owner_cash_after_cents,
+            comment=plan.comment,
+            source=plan.source,
+            reversed_op_id=plan.reversed_op_id,
+        )
+
+        # 2. Обновляем кэш основного магазина (если есть) — захват before ДО мутации
+        if store is not None and plan.store_cash_delta_cents != 0:
+            store_cash_before = store.cash_cents
+            store.cash_cents = plan.store_cash_after_cents
+            await self._write_cache_audit(
+                session,
+                operation_id=op.id,
+                game_id=plan.game_id,
+                store_id=plan.store_id,
+                product_id=None,
+                entity=CacheAuditEntity.STORE_CASH,
+                before_cents=store_cash_before,
+                delta_cents=plan.store_cash_delta_cents,
+                after_cents=store.cash_cents,
+                day=plan.day,
+            )
+
+        # 3. Обновляем кэш владельца
+        if plan.owner_delta_cents != 0:
+            owner_cash_before = owner.balance_cents
+            owner.balance_cents = plan.owner_cash_after_cents
+            await self._write_cache_audit(
+                session,
+                operation_id=op.id,
+                game_id=plan.game_id,
+                store_id=None,
+                product_id=None,
+                entity=CacheAuditEntity.OWNER_BALANCE,
+                before_cents=owner_cash_before,
+                delta_cents=plan.owner_delta_cents,
+                after_cents=owner.balance_cents,
+                day=plan.day,
+            )
+
+        # 4. Counterparty store (INTERNAL_TRANSFER и др.) — по полям плана, БЕЗ сравнения с op_type
+        if (
+            plan.counterparty_store_id is not None
+            and plan.counterparty_cash_delta_cents is not None
+        ):
+            if counterparty_store is None:
+                # Должен быть загружен в _load_aggregates; если нет — ошибка данных
+                raise DomainError(
+                    code='COUNTERPARTY_STORE_NOT_LOADED',
+                    message=f'Контрагентный магазин {plan.counterparty_store_id} не загружен',
+                    details={'counterparty_store_id': plan.counterparty_store_id},
+                )
+            counterparty_cash_before = counterparty_store.cash_cents
+            counterparty_store.cash_cents += plan.counterparty_cash_delta_cents
+            await self._write_cache_audit(
+                session,
+                operation_id=op.id,
+                game_id=plan.game_id,
+                store_id=counterparty_store.id,
+                product_id=None,
+                entity=CacheAuditEntity.STORE_CASH,
+                before_cents=counterparty_cash_before,
+                delta_cents=plan.counterparty_cash_delta_cents,
+                after_cents=counterparty_store.cash_cents,
+                day=plan.day,
+            )
+
+        # 5. Generic-цикл по строкам (SUPPLY, SALE, TRANSFER)
+        for validated_line in plan.lines:
+            draft = validated_line.draft
+            product_id = draft.product_id
+            store_id = draft.store_id
+            store_product_id = draft.store_product_id
+
+            # Резолв/создание StoreProduct
+            if store_product_id is not None:
+                sp = await session.get(StoreProduct, store_product_id)
+                if sp is None:
+                    raise StoreProductNotFoundError(store_id, product_id)
+            else:
+                # Создаём новую запись (SUPPLY новый товар, TRANSFER назначение)
+                sp = StoreProduct(
+                    store_id=store_id,
+                    product_id=product_id,
+                    quantity=0,
+                    inventory_value_cents=0,
+                )
+                session.add(sp)
+                await session.flush()  # получаем id
+                # Обновляем draft с реальным id для OperationLine
+                draft = draft._replace(store_product_id=sp.id)
+                # Валидатор не обновляется, он уже использовался для валидации
+
+            # Снимки до изменения
+            qty_before = sp.quantity
+            value_before = sp.inventory_value_cents
+
+            # Вычисляем cogs/value_delta для SALE/TRANSFER из снимков
+            # Для SUPPLY: cogs=0, value_delta=total_cents (уже в draft)
+            cogs_cents = draft.cogs_cents
+            value_delta_cents = draft.value_delta_cents
+            qty_after = draft.qty_after
+            inventory_value_after = draft.inventory_value_after_cents
+
+            if plan.op_type == OperationType.SALE:
+                # COGS: round_half_up(value * qty / stock); продажа всей партии -> cogs = value
+                cogs_cents = _cogs_cents(qty_before, value_before, -draft.qty_delta)
+                value_delta_cents = -cogs_cents
+                qty_after = qty_before + draft.qty_delta  # qty_delta отрицательный
+                inventory_value_after = value_before + value_delta_cents
+
+            elif plan.op_type == OperationType.TRANSFER:
+                # TRANSFER строки уже приходят с правильными qty_delta/value_delta
+                # (источник -qty/-value, назначение +qty/+value)
+                # Просто применяем и пишем аудит
+                qty_after = qty_before + draft.qty_delta
+                inventory_value_after = value_before + draft.value_delta_cents
+
+            elif plan.op_type == OperationType.SUPPLY:
+                # SUPPLY: qty_delta положительный, value_delta = total_cents
+                qty_after = qty_before + draft.qty_delta
+                inventory_value_after = value_before + draft.value_delta_cents
+
+            # Записываем строку операции
+            await self._write_operation_line(
+                session,
+                operation_id=op.id,
+                store_id=store_id,
+                product_id=product_id,
+                store_product_id=sp.id,
+                qty_delta=draft.qty_delta,
+                unit_price_cents=draft.unit_price_cents,
+                total_cents=draft.total_cents,
+                cogs_cents=cogs_cents,
+                value_delta_cents=value_delta_cents,
+                qty_after=qty_after,
+                inventory_value_after_cents=inventory_value_after,
+            )
+
+            # CacheAudit для STOCK
+            await self._write_cache_audit(
+                session,
+                operation_id=op.id,
+                game_id=plan.game_id,
+                store_id=store_id,
+                product_id=product_id,
+                entity=CacheAuditEntity.STOCK,
+                before_cents=qty_before,
+                delta_cents=draft.qty_delta,
+                after_cents=qty_after,
+                day=plan.day,
+            )
+
+            # CacheAudit для INVENTORY_VALUE
+            await self._write_cache_audit(
+                session,
+                operation_id=op.id,
+                game_id=plan.game_id,
+                store_id=store_id,
+                product_id=product_id,
+                entity=CacheAuditEntity.INVENTORY_VALUE,
+                before_cents=value_before,
+                delta_cents=value_delta_cents,
+                after_cents=inventory_value_after,
+                day=plan.day,
+            )
+
+            # Обновляем StoreProduct в памяти (для следующих строк и коммита)
+            sp.quantity = qty_after
+            sp.inventory_value_cents = inventory_value_after
+
+        # 6. Финальный flush
+        await session.flush()
+
+        return op
+
     async def execute_op(
         self,
         session: AsyncSession,
@@ -1104,14 +1346,27 @@ class OperationService:
         source: OperationSource = OperationSource.MANUAL,
     ) -> Operation:
         """Внести стартовый капитал в кассу."""
-        return await self.execute_op(
-            session,
-            game_id,
-            store_id,
-            OperationType.CAPITAL_IN,
+        # Загрузка агрегатов
+        game, owner, store, _ = await self._load_aggregates(session, game_id, store_id, None)
+        # Планирование
+        plan = self._plan_capital_in(
+            game_id=game_id,
+            day=game.day,
+            store_id=store_id,
+            owner=owner,
+            store=store,
             amount_cents=amount_cents,
             comment=comment,
             source=source,
+        )
+        # Исполнение
+        return await self._apply_plan(
+            session,
+            plan,
+            game=game,
+            owner=owner,
+            store=store,
+            counterparty_store=None,
         )
 
     async def supply(

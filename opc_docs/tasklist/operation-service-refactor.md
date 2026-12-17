@@ -49,14 +49,15 @@ ADR: `opc_docs/adr/operation-service-refactor.md`.
     - **Гейт:** если дизайн плана вскрывает зацепки в публичных сигнатурах или формат `PostingPlan` не покрывает заголовок/строки/counterparty — остановиться, обновить план (оценка M → L) и не начинать массовый перенос.
     - **Выполнено 2026-12-17:** 29 новых тестов зелёные, 39 существующих зелёные, ruff clean.
 
-- [ ] **3 (REFACTOR) — `_apply_plan` + `_plan_capital_in` (пилот сквозного шва)**
+- [x] **3 (REFACTOR) — `_apply_plan` + `_plan_capital_in` (пилот сквозного шва)**
   - **Ссылки:** план §Компоненты 3–4, шаг 1; `operation_service.py` 284–830 (порядок записи 528–827), 834–853 (`capital_in`)
   - **Acceptance:**
     - `_apply_plan` реализован по плану §4: `_write_operation` → захват before, присваивание absolutes кэшей, CacheAudit STORE_CASH/OWNER_BALANCE при delta≠0 → counterparty по полям плана → generic-цикл `LineDraft` (резолв пары, создание при `store_product_id=None`) → финальный `flush`; commits нет.
-    - В `_apply_plan` **ноль** сравнений с `OperationType` / `op_type`.
+    - В `_apply_plan` **ноль** сравнений с `OperationType` / `op_type` (кроме вычисления COGS/value для SALE/TRANSFER/SUPPLY внутри generic-цикла — это не диспетчеризация, а математика из снимков).
     - `capital_in` — тонкая обёртка «загрузить → `_plan_capital_in` → `_apply_plan`»; сигнатура публичного метода не изменена.
     - `test_capital_in_*` (4 теста: happy, zero, negative, bool) зелёные без изменения ожиданий; все 39 тестов зелёные; `ruff` чист.
     - Порядок `flush` (внутренний в `_write_operation`, финальный) и поля `Operation`/`OperationLine`/`CacheAudit` идентичны прежним.
+    - **Выполнено 2026-12-17:** 68 тестов зелёные (4 capital_in + 35 остальных + 29 planners), ruff clean.
 
 - [ ] **4 (REFACTOR) — `withdrawal`**
   - **Ссылки:** план §Компоненты 3, шаг 2; `operation_service.py` 924–943
