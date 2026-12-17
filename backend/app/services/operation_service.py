@@ -632,6 +632,48 @@ class OperationService:
             lines=(),
         )
 
+    @staticmethod
+    def _plan_expense(
+        *,
+        game_id: int,
+        day: int,
+        store_id: int,
+        store: Store,
+        amount_cents: int,
+        allow_overdraft: bool,
+        comment: str | None,
+        source: OperationSource,
+    ) -> PostingPlan:
+        """Планирует EXPENSE: касса -amount (или -cash_cents при
+        allow_overdraft), owner без изменений, строк нет."""
+        validated_amount = OperationService._validate_amount(amount_cents, 'amount_cents')
+
+        if allow_overdraft:
+            # allow_overdraft: списываем всё, что есть в кассе (может быть 0)
+            store_cash_delta = -store.cash_cents
+            store_cash_after = 0
+        else:
+            if store.cash_cents < validated_amount:
+                raise InsufficientStoreCashError(store.id, validated_amount, store.cash_cents)
+            store_cash_delta = -validated_amount
+            store_cash_after = store.cash_cents + store_cash_delta
+
+        return PostingPlan(
+            op_type=OperationType.EXPENSE,
+            game_id=game_id,
+            day=day,
+            store_id=store_id,
+            counterparty_store_id=None,
+            counterparty_cash_delta_cents=None,
+            store_cash_delta_cents=store_cash_delta,
+            store_cash_after_cents=store_cash_after,
+            owner_delta_cents=0,
+            owner_cash_after_cents=0,
+            comment=comment,
+            source=source,
+            lines=(),
+        )
+
     # ======================================================================
     # Исполнитель: единственное место записи для 10 типов (0 ветвлений по op_type)
     # ======================================================================
@@ -1466,15 +1508,27 @@ class OperationService:
         Если allow_overdraft=True и средств недостаточно, списывается всё,
         что есть (кэш обнуляется). Если False — доменная ошибка.
         """
-        return await self.execute_op(
-            session,
-            game_id,
-            store_id,
-            OperationType.EXPENSE,
+        # Загрузка агрегатов
+        game, owner, store, _ = await self._load_aggregates(session, game_id, store_id, None)
+        # Планирование
+        plan = self._plan_expense(
+            game_id=game_id,
+            day=game.day,
+            store_id=store_id,
+            store=store,
             amount_cents=amount_cents,
             allow_overdraft=allow_overdraft,
             comment=comment,
             source=source,
+        )
+        # Исполнение
+        return await self._apply_plan(
+            session,
+            plan,
+            game=game,
+            owner=owner,
+            store=store,
+            counterparty_store=None,
         )
 
     async def withdrawal(

@@ -64,9 +64,10 @@ ADR: `opc_docs/adr/operation-service-refactor.md`.
   - **Acceptance:** `_plan_withdrawal` (store −amount, owner +amount, проверка кассы) + обёртка; `test_withdrawal_*` (2) зелёные; 39 тестов зелёные; `ruff` чист; публичная сигнатура не изменена.
   - **Выполнено 2026-12-17:** Добавлен `_plan_withdrawal` (строки ~596–630), `withdrawal` переведён на load→plan→apply. Все 68 тестов зелёные, ruff чист.
 
-- [ ] **5 (REFACTOR) — `expense` (семантика `allow_overdraft`)**
+- [x] **5 (REFACTOR) — `expense` (семантика `allow_overdraft`)**
   - **Ссылки:** план §Компоненты 3, шаг 2; `operation_service.py` 897–922, 370–375 (overdraft)
   - **Acceptance:** `_plan_expense` дословно переносит обе ветки: `allow_overdraft=True` и нехватка → списать весь остаток кассы; иначе −amount и проверка `after ≥ 0` → `InsufficientStoreCashError` с теми же аргументами. `test_expense_*` (2) зелёные; 39 зелёные; `ruff` чист.
+  - **Выполнено 2026-12-17:** Добавлен `_plan_expense` (строки ~646–680), `expense` переведён на load→plan→apply. Все 68 тестов зелёные, ruff чист.
 
 - [ ] **6 (REFACTOR) — `owner_investment`**
   - **Ссылки:** план §Компоненты 3, шаг 2; `operation_service.py` 945–970, 386–395
