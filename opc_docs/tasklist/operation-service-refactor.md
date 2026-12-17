@@ -69,9 +69,10 @@ ADR: `opc_docs/adr/operation-service-refactor.md`.
   - **Acceptance:** `_plan_expense` дословно переносит обе ветки: `allow_overdraft=True` и нехватка → списать весь остаток кассы; иначе −amount и проверка `after ≥ 0` → `InsufficientStoreCashError` с теми же аргументами. `test_expense_*` (2) зелёные; 39 зелёные; `ruff` чист.
   - **Выполнено 2026-12-17:** Добавлен `_plan_expense` (строки ~646–680), `expense` переведён на load→plan→apply. Все 68 тестов зелёные, ruff чист.
 
-- [ ] **6 (REFACTOR) — `owner_investment`**
+- [x] **6 (REFACTOR) — `owner_investment`**
   - **Ссылки:** план §Компоненты 3, шаг 2; `operation_service.py` 945–970, 386–395
   - **Acceptance:** `_plan_owner_investment` сохраняет обе суммы 0 → `InvalidAmountError` (то же сообщение) и owner-нехватку → `InsufficientOwnerBalanceError`. `test_owner_investment_*` (3) зелёные; 39 зелёные; `ruff` чист.
+  - **Выполнено 2026-12-17:** Добавлен `_plan_owner_investment` (строки ~683–735), `owner_investment` переведён на load→plan→apply. Все 68 тестов зелёные, ruff чист.
 
 - [ ] **7 (REFACTOR) — `investment`**
   - **Ссылки:** план §Компоненты 3, шаг 2; `operation_service.py` 1081–1106, 398–415, 519–525
