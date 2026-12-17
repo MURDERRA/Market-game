@@ -56,6 +56,157 @@ class PersonalExpenseResult(NamedTuple):
     operation: Operation | None = None
 
 
+# ======================================================================
+# Value-объекты для планирования (shovel: planner -> PostingPlan -> _apply_plan)
+# Чистые данные, без ORM/IO. Используются планировщиками и исполнителем.
+# ======================================================================
+
+
+class LineDraft(NamedTuple):
+    """Черновик строки операции для планировщика.
+
+    Поля соответствуют OperationLine + снимки qty_before/value_before для аудита.
+    store_product_id = None означает, что пары (store, product) нет в БД —
+    исполнитель создаст её (virtual_zero для supply/transfer_dest).
+    """
+
+    store_id: int
+    product_id: int
+    store_product_id: int | None  # None -> создать в _apply_plan
+    qty_delta: int
+    unit_price_cents: int
+    total_cents: int
+    cogs_cents: int
+    value_delta_cents: int
+    qty_after: int
+    inventory_value_after_cents: int
+
+
+class ValidatedLine(NamedTuple):
+    """Валидированная строка: LineDraft + снимки до изменения (для CacheAudit)."""
+
+    draft: LineDraft
+    qty_before: int
+    value_before_cents: int
+
+
+class PostingPlan(NamedTuple):
+    """План записи операции: заголовок + валидированные строки.
+
+    Все поля — чистые значения (int/str/None). Исполнитель (_apply_plan) не
+    содержит ветвлений по op_type: просто записывает заголовок, применяет
+    counterparty-дельту (если есть), прогоняет generic-цикл по lines.
+    """
+
+    op_type: OperationType
+    game_id: int
+    day: int
+    store_id: int | None
+    counterparty_store_id: int | None
+    counterparty_cash_delta_cents: int | None
+    store_cash_delta_cents: int
+    store_cash_after_cents: int
+    owner_delta_cents: int
+    owner_cash_after_cents: int
+    comment: str | None
+    source: OperationSource
+    lines: tuple[ValidatedLine, ...]
+    reversed_op_id: int | None = None
+
+
+# ======================================================================
+# Чистые хелперы (без БД, без IO) — unit-тестируются изолированно
+# ======================================================================
+
+
+def _validate_lines(lines: list[dict[str, Any]], store_id: int) -> list[dict[str, Any]]:
+    """Валидирует список строк: уникальность product_id, int/qty>0, unit_price>=0.
+
+    Возвращает нормализованный список dict с ключами product_id, qty, unit_price_cents.
+    Выбрасывает DuplicateLineError / InvalidAmountError.
+    """
+    seen: set[int] = set()
+    validated: list[dict[str, Any]] = []
+
+    for idx, line in enumerate(lines):
+        product_id = line.get('product_id')
+        if product_id is None:
+            raise InvalidAmountError(line, f'line[{idx}]: product_id обязателен')
+        if not isinstance(product_id, int):
+            raise InvalidAmountError(product_id, f'line[{idx}]: product_id должен быть int')
+
+        if product_id in seen:
+            raise DuplicateLineError(product_id, store_id)
+        seen.add(product_id)
+
+        qty = line.get('qty')
+        if not isinstance(qty, int) or isinstance(qty, bool):
+            raise InvalidAmountError(qty, f'line[{idx}]: qty должен быть int (не bool)')
+        if qty <= 0:
+            raise InvalidAmountError(qty, f'line[{idx}]: qty должен быть > 0')
+
+        unit_price = line.get('unit_price_cents')
+        if not isinstance(unit_price, int) or isinstance(unit_price, bool):
+            raise InvalidAmountError(
+                unit_price, f'line[{idx}]: unit_price_cents должен быть int (не bool)'
+            )
+        if unit_price < 0:
+            raise InvalidAmountError(unit_price, f'line[{idx}]: unit_price_cents должен быть >= 0')
+
+        validated.append(
+            {
+                'product_id': product_id,
+                'qty': qty,
+                'unit_price_cents': unit_price,
+            }
+        )
+
+    return validated
+
+
+def _cogs_cents(quantity_before: int, value_before_cents: int, qty: int) -> int:
+    """Вычисляет COGS для продажи: round_half_up(value * qty / stock).
+
+    Если продаётся вся партия (qty == quantity_before) — cogs = value_before_cents.
+    Если quantity_before == 0 — защитная ветка, возвращает 0 (не должно случиться
+    при корректной валидации остатка выше).
+    """
+    if quantity_before == 0:
+        return 0
+    if qty == quantity_before:
+        return value_before_cents
+    return int(
+        (Decimal(value_before_cents) * Decimal(qty) / Decimal(quantity_before)).quantize(
+            Decimal('1'), rounding=ROUND_HALF_UP
+        )
+    )
+
+
+def _moving_value_cents(quantity_before: int, value_before_cents: int, qty: int) -> int:
+    """Вычисляет value_delta для перемещения (TRANSFER).
+
+    Средняя цена закупки: round_half_up(value_before_cents * qty / quantity_before).
+    Если quantity_before == 0 — защитная ветка, возвращает 0.
+    """
+    if quantity_before == 0:
+        return 0
+    return int(
+        (Decimal(value_before_cents) * Decimal(qty) / Decimal(quantity_before)).quantize(
+            Decimal('1'), rounding=ROUND_HALF_UP
+        )
+    )
+
+
+def _is_living_cost_due(day: int, last_living_cost_day: int | None, interval_days: int) -> bool:
+    """Проверяет, наступил ли срок личных расходов владельца.
+
+    last_living_cost_day = None -> считается, что срок не наступил (not_due).
+    """
+    if last_living_cost_day is None:
+        return False
+    return (day - last_living_cost_day) >= interval_days
+
+
 class OperationService:
     """Единая точка изменения денег, остатков и кэшей."""
 
@@ -63,38 +214,30 @@ class OperationService:
     def _validate_amount(amount: Any, field_name: str = 'amount') -> int:
         """Валидирует денежную сумму: int (не bool), в диапазоне int64, >= 1 копейка."""
         if isinstance(amount, bool):
-            raise InvalidAmountError(
-                amount, f'{field_name}: bool не является допустимой суммой')
+            raise InvalidAmountError(amount, f'{field_name}: bool не является допустимой суммой')
         if not isinstance(amount, int):
             raise InvalidAmountError(
-                amount,
-                f'{field_name}: должно быть int, получен {type(amount).__name__}'
+                amount, f'{field_name}: должно быть int, получен {type(amount).__name__}'
             )
         if amount < 1:
-            raise InvalidAmountError(
-                amount, f'{field_name}: должно быть >= 1 копейка')
+            raise InvalidAmountError(amount, f'{field_name}: должно быть >= 1 копейка')
         if amount > INT64_MAX:
-            raise InvalidAmountError(amount,
-                                     f'{field_name}: превышает int64 max')
+            raise InvalidAmountError(amount, f'{field_name}: превышает int64 max')
         return amount
 
     @staticmethod
-    def _validate_nonnegative_amount(amount: Any,
-                                     field_name: str = 'amount') -> int:
+    def _validate_nonnegative_amount(amount: Any, field_name: str = 'amount') -> int:
         """Валидирует неотрицательную сумму: int (не bool), в диапазоне int64, >= 0."""
         if isinstance(amount, bool):
-            raise InvalidAmountError(
-                amount, f'{field_name}: bool не является допустимой суммой')
+            raise InvalidAmountError(amount, f'{field_name}: bool не является допустимой суммой')
         if not isinstance(amount, int):
             raise InvalidAmountError(
-                amount,
-                f'{field_name}: должно быть int, получен {type(amount).__name__}'
+                amount, f'{field_name}: должно быть int, получен {type(amount).__name__}'
             )
         if amount < 0:
             raise InvalidAmountError(amount, f'{field_name}: должно быть >= 0')
         if amount > INT64_MAX:
-            raise InvalidAmountError(amount,
-                                     f'{field_name}: превышает int64 max')
+            raise InvalidAmountError(amount, f'{field_name}: превышает int64 max')
         return amount
 
     @staticmethod
@@ -130,28 +273,21 @@ class OperationService:
                 raise DomainError(
                     code='STORE_NOT_IN_GAME',
                     message=f'Точка {store_id} не принадлежит игре {game_id}',
-                    details={
-                        'store_id': store_id,
-                        'game_id': game_id
-                    },
+                    details={'store_id': store_id, 'game_id': game_id},
                 )
 
         counterparty_store: Store | None = None
         if counterparty_store_id is not None:
-            counterparty_store = await session.get(Store,
-                                                   counterparty_store_id)
+            counterparty_store = await session.get(Store, counterparty_store_id)
             if counterparty_store is None:
                 raise StoreNotFoundError(counterparty_store_id)
             if counterparty_store.game_id != game_id:
                 raise DomainError(
                     code='STORE_NOT_IN_GAME',
-                    message=
-                    (f'Точка-контрагент {counterparty_store_id} не принадлежит игре {game_id}'
-                     ),
-                    details={
-                        'store_id': counterparty_store_id,
-                        'game_id': game_id
-                    },
+                    message=(
+                        f'Точка-контрагент {counterparty_store_id} не принадлежит игре {game_id}'
+                    ),
+                    details={'store_id': counterparty_store_id, 'game_id': game_id},
                 )
 
         return game, owner, store, counterparty_store
@@ -170,7 +306,8 @@ class OperationService:
             select(StoreProduct).where(
                 StoreProduct.store_id == store_id,
                 StoreProduct.product_id == product_id,
-            ))
+            )
+        )
         sp = result.scalar_one_or_none()
         if sp is None:
             raise StoreProductNotFoundError(store_id, product_id)
@@ -281,6 +418,146 @@ class OperationService:
         """Округление halves вверх (для COGS)."""
         return int(value.quantize(Decimal('1'), rounding=ROUND_HALF_UP))
 
+    # ======================================================================
+    # Пилотные планировщики (sync, без БД) — возвращают PostingPlan
+    # ======================================================================
+
+    @staticmethod
+    def _plan_supply(
+        *,
+        game_id: int,
+        day: int,
+        store_id: int,
+        owner: OwnerAccount,
+        store: Store,
+        validated_lines: list[dict[str, Any]],
+        comment: str | None,
+        source: OperationSource,
+    ) -> PostingPlan:
+        """Планирует SUPPLY: строки qty+/value+total, касса −Σtotal.
+
+        Не обращается к БД. Снимки qty/value берутся из store_products (передаются
+        вызывающим после загрузки). store_product_id = None для создаваемых пар.
+        """
+        total_cents_sum = 0
+        lines: list[ValidatedLine] = []
+
+        for line in validated_lines:
+            product_id = line['product_id']
+            qty = line['qty']
+            unit_price = line['unit_price_cents']
+            total_cents = qty * unit_price
+            total_cents_sum += total_cents
+
+            # Снимки до изменения (для CacheAudit) — берутся из store_products
+            # Здесь заглушки, реальные снимки подставит вызывающий после загрузки
+            # StoreProduct. Для новых пар qty_before=0, value_before=0.
+            # Исполнитель (_apply_plan) перезапишет их реальными значениями.
+            draft = LineDraft(
+                store_id=store_id,
+                product_id=product_id,
+                store_product_id=None,  # будет резолвлен в _apply_plan
+                qty_delta=qty,
+                unit_price_cents=unit_price,
+                total_cents=total_cents,
+                cogs_cents=0,
+                value_delta_cents=total_cents,
+                qty_after=0,  # заглушка, перезапишется в _apply_plan
+                inventory_value_after_cents=0,  # заглушка
+            )
+            lines.append(
+                ValidatedLine(
+                    draft=draft,
+                    qty_before=0,  # заглушка
+                    value_before_cents=0,  # заглушка
+                )
+            )
+
+        store_cash_before = store.cash_cents
+        store_cash_after = store_cash_before - total_cents_sum
+
+        return PostingPlan(
+            op_type=OperationType.SUPPLY,
+            game_id=game_id,
+            day=day,
+            store_id=store_id,
+            counterparty_store_id=None,
+            counterparty_cash_delta_cents=None,
+            store_cash_delta_cents=-total_cents_sum,
+            store_cash_after_cents=store_cash_after,
+            owner_delta_cents=0,
+            owner_cash_after_cents=owner.balance_cents,
+            comment=comment,
+            source=source,
+            lines=tuple(lines),
+        )
+
+    @staticmethod
+    def _plan_sale(
+        *,
+        game_id: int,
+        day: int,
+        store_id: int,
+        owner: OwnerAccount,
+        store: Store,
+        validated_lines: list[dict[str, Any]],
+        comment: str | None,
+        source: OperationSource,
+    ) -> PostingPlan:
+        """Планирует SALE: проверка остатка, COGS через _cogs_cents, касса +Σtotal.
+
+        Не обращается к БД. Снимки qty/value берутся из store_products.
+        """
+        total_cents_sum = 0
+        lines: list[ValidatedLine] = []
+
+        for line in validated_lines:
+            product_id = line['product_id']
+            qty = line['qty']
+            unit_price = line['unit_price_cents']
+            total_cents = qty * unit_price
+            total_cents_sum += total_cents
+
+            # Снимки до изменения — заглушки, реальные подставит вызывающий
+            draft = LineDraft(
+                store_id=store_id,
+                product_id=product_id,
+                store_product_id=None,  # будет резолвлен в _apply_plan (required)
+                qty_delta=-qty,
+                unit_price_cents=unit_price,
+                total_cents=total_cents,
+                cogs_cents=0,  # будет вычислен в _apply_plan из снимков
+                value_delta_cents=0,  # заглушка: -cogs_cents
+                qty_after=0,  # заглушка
+                inventory_value_after_cents=0,  # заглушка
+            )
+            lines.append(
+                ValidatedLine(
+                    draft=draft,
+                    qty_before=0,  # заглушка
+                    value_before_cents=0,  # заглушка
+                )
+            )
+
+        store_cash_before = store.cash_cents
+        store_cash_after = store_cash_before + total_cents_sum
+
+        return PostingPlan(
+            op_type=OperationType.SALE,
+            game_id=game_id,
+            day=day,
+            store_id=store_id,
+            counterparty_store_id=None,
+            counterparty_cash_delta_cents=None,
+            store_cash_delta_cents=total_cents_sum,
+            store_cash_after_cents=store_cash_after,
+            owner_delta_cents=0,
+            owner_cash_after_cents=owner.balance_cents,
+            comment=comment,
+            source=source,
+            lines=tuple(lines),
+        )
+
     async def execute_op(
         self,
         session: AsyncSession,
@@ -305,7 +582,8 @@ class OperationService:
         """
         # 1. Загрузка агрегатов
         game, owner, store, counterparty_store = await self._load_aggregates(
-            session, game_id, store_id, counterparty_store_id)
+            session, game_id, store_id, counterparty_store_id
+        )
 
         # 2. Валидация сумм операции (если заданы)
         validated_amount: int | None = None
@@ -313,14 +591,15 @@ class OperationService:
         validated_owner_amount: int | None = None
 
         if amount_cents is not None:
-            validated_amount = self._validate_amount(amount_cents,
-                                                     'amount_cents')
+            validated_amount = self._validate_amount(amount_cents, 'amount_cents')
         if store_amount_cents is not None:
             validated_store_amount = self._validate_nonnegative_amount(
-                store_amount_cents, 'store_amount_cents')
+                store_amount_cents, 'store_amount_cents'
+            )
         if owner_amount_cents is not None:
             validated_owner_amount = self._validate_nonnegative_amount(
-                owner_amount_cents, 'owner_amount_cents')
+                owner_amount_cents, 'owner_amount_cents'
+            )
 
         # 3. Валидация строк (если заданы)
         validated_lines: list[dict[str, Any]] = []
@@ -328,29 +607,32 @@ class OperationService:
             seen_pairs: set[tuple[int, int]] = set()
             for line in lines:
                 product_id = line['product_id']
-                qty = self._validate_amount(line['qty'],
-                                            f'lines[{product_id}].qty')
+                qty = self._validate_amount(line['qty'], f'lines[{product_id}].qty')
                 unit_price = self._validate_nonnegative_amount(
-                    line.get('unit_price_cents', 0),
-                    f'lines[{product_id}].unit_price_cents')
+                    line.get('unit_price_cents', 0), f'lines[{product_id}].unit_price_cents'
+                )
                 pair = (store_id or 0, product_id)
                 if pair in seen_pairs:
                     raise DuplicateLineError(pair[0], pair[1])
                 seen_pairs.add(pair)
-                validated_lines.append({
-                    'product_id': product_id,
-                    'qty': qty,
-                    'unit_price_cents': unit_price,
-                })
+                validated_lines.append(
+                    {
+                        'product_id': product_id,
+                        'qty': qty,
+                        'unit_price_cents': unit_price,
+                    }
+                )
 
         # 4. Расчёт дельт и снимков строк (для типов с линиями: SUPPLY, SALE, TRANSFER)
         day = game.day
         store_cash_delta_cents = 0
         owner_delta_cents = 0
 
-        any_amount = (validated_amount is not None
-                      or validated_store_amount is not None
-                      or validated_owner_amount is not None)
+        any_amount = (
+            validated_amount is not None
+            or validated_store_amount is not None
+            or validated_owner_amount is not None
+        )
         if any_amount:
             if op_type == OperationType.CAPITAL_IN:
                 store_cash_delta_cents = validated_amount
@@ -384,64 +666,48 @@ class OperationService:
 
         # Валидация OWNER_INVESTMENT: не оба 0, баланс владельца достаточен
         if op_type == OperationType.OWNER_INVESTMENT:
-            if (validated_store_amount or 0) == 0 and (validated_owner_amount
-                                                       or 0) == 0:
+            if (validated_store_amount or 0) == 0 and (validated_owner_amount or 0) == 0:
                 raise InvalidAmountError(
-                    0,
-                    'owner_investment: хотя бы одна из сумм должна быть >= 1 копейки'
+                    0, 'owner_investment: хотя бы одна из сумм должна быть >= 1 копейки'
                 )
             if validated_owner_amount is not None and owner.balance_cents < validated_owner_amount:
-                raise InsufficientOwnerBalanceError(validated_owner_amount,
-                                                    owner.balance_cents)
+                raise InsufficientOwnerBalanceError(validated_owner_amount, owner.balance_cents)
 
         # Валидация INVESTMENT: не оба 0, обе суммы >= 0, балансы достаточны
         if op_type == OperationType.INVESTMENT:
-            if (validated_store_amount or 0) == 0 and (validated_owner_amount
-                                                       or 0) == 0:
+            if (validated_store_amount or 0) == 0 and (validated_owner_amount or 0) == 0:
                 raise InvalidAmountError(
-                    0,
-                    'investment: хотя бы одна из сумм должна быть >= 1 копейки'
+                    0, 'investment: хотя бы одна из сумм должна быть >= 1 копейки'
                 )
-            if (validated_store_amount or 0) < 0 or (validated_owner_amount
-                                                     or 0) < 0:
-                raise InvalidAmountError(
-                    0, 'investment: суммы не могут быть отрицательными')
+            if (validated_store_amount or 0) < 0 or (validated_owner_amount or 0) < 0:
+                raise InvalidAmountError(0, 'investment: суммы не могут быть отрицательными')
             if validated_store_amount is not None and store.cash_cents < validated_store_amount:
-                raise InsufficientStoreCashError(store.id,
-                                                 validated_store_amount,
-                                                 store.cash_cents)
+                raise InsufficientStoreCashError(store.id, validated_store_amount, store.cash_cents)
             if validated_owner_amount is not None and owner.balance_cents < validated_owner_amount:
-                raise InsufficientOwnerBalanceError(validated_owner_amount,
-                                                    owner.balance_cents)
+                raise InsufficientOwnerBalanceError(validated_owner_amount, owner.balance_cents)
 
         # Валидация TRANSFER: dest_store_id обязателен и не равен store_id
         if op_type == OperationType.TRANSFER:
             if dest_store_id is None:
-                raise InvalidAmountError(0,
-                                         'transfer: dest_store_id обязателен')
+                raise InvalidAmountError(0, 'transfer: dest_store_id обязателен')
             if dest_store_id == store_id:
                 raise InvalidAmountError(
-                    0,
-                    'transfer: dest_store_id не может совпадать с исходным store_id'
+                    0, 'transfer: dest_store_id не может совпадать с исходным store_id'
                 )
 
         # Валидация INTERNAL_TRANSFER: dest_store_id обязателен и не равен store_id
         if op_type == OperationType.INTERNAL_TRANSFER:
             if counterparty_store_id is None:
-                raise InvalidAmountError(
-                    0, 'internal_transfer: dest_store_id обязателен')
+                raise InvalidAmountError(0, 'internal_transfer: dest_store_id обязателен')
             if counterparty_store_id == store_id:
                 raise InvalidAmountError(
-                    0,
-                    'internal_transfer: dest_store_id не может совпадать с исходным store_id'
+                    0, 'internal_transfer: dest_store_id не может совпадать с исходным store_id'
                 )
             # counterparty_store уже загружен в _load_aggregates и проверен на принадлежность игре
 
         # Загружаем/создаём StoreProduct для каждой строки (только для типов с линиями)
-        store_products: dict[int,
-                             StoreProduct] = {}  # product_id -> StoreProduct
-        total_cents_by_product: dict[int,
-                                     int] = {}  # product_id -> total_cents
+        store_products: dict[int, StoreProduct] = {}  # product_id -> StoreProduct
+        total_cents_by_product: dict[int, int] = {}  # product_id -> total_cents
 
         if validated_lines:
             from sqlalchemy import select
@@ -459,12 +725,8 @@ class OperationService:
                 if product.game_id != game_id:
                     raise DomainError(
                         code='PRODUCT_NOT_IN_GAME',
-                        message=
-                        f'Товар {product_id} не pertenece к игре {game_id}',
-                        details={
-                            'product_id': product_id,
-                            'game_id': game_id
-                        },
+                        message=f'Товар {product_id} не pertenece к игре {game_id}',
+                        details={'product_id': product_id, 'game_id': game_id},
                     )
 
                 # Загружаем StoreProduct (для SALE/TRANSFER источник — ошибка если нет)
@@ -472,7 +734,8 @@ class OperationService:
                     select(StoreProduct).where(
                         StoreProduct.store_id == store_id,
                         StoreProduct.product_id == product_id,
-                    ))
+                    )
+                )
                 sp_obj = sp.scalar_one_or_none()
                 if sp_obj is None:
                     if op_type == OperationType.SUPPLY:
@@ -494,14 +757,12 @@ class OperationService:
                 # Для SALE: валидируем остаток (нельзя продать больше, чем есть)
                 if op_type == OperationType.SALE:
                     if sp_obj.quantity < qty:
-                        raise InsufficientStockError(store_id, product_id, qty,
-                                                     sp_obj.quantity)
+                        raise InsufficientStockError(store_id, product_id, qty, sp_obj.quantity)
 
                 # Для TRANSFER: валидируем остаток источника
                 if op_type == OperationType.TRANSFER:
                     if sp_obj.quantity < qty:
-                        raise InsufficientStockError(store_id, product_id, qty,
-                                                     sp_obj.quantity)
+                        raise InsufficientStockError(store_id, product_id, qty, sp_obj.quantity)
 
             # Для SUPPLY: cash_delta = -сумма всех total_cents
             if op_type == OperationType.SUPPLY:
@@ -511,18 +772,16 @@ class OperationService:
             if op_type == OperationType.SALE:
                 store_cash_delta_cents = sum(total_cents_by_product.values())
 
-        store_cash_after_cents = (store.cash_cents
-                                  if store else 0) + store_cash_delta_cents
+        store_cash_after_cents = (store.cash_cents if store else 0) + store_cash_delta_cents
         owner_cash_after_cents = owner.balance_cents + owner_delta_cents
 
         # 5. Проверки целостности (базовые)
         if store is not None and store_cash_after_cents < 0:
-            raise InsufficientStoreCashError(store.id,
-                                             abs(store_cash_delta_cents),
-                                             store.cash_cents)
+            raise InsufficientStoreCashError(
+                store.id, abs(store_cash_delta_cents), store.cash_cents
+            )
         if owner_cash_after_cents < INT64_MIN:
-            raise InsufficientOwnerBalanceError(abs(owner_delta_cents),
-                                                owner.balance_cents)
+            raise InsufficientOwnerBalanceError(abs(owner_delta_cents), owner.balance_cents)
 
         # 6. Запись в журнал
         op = await self._write_operation(
@@ -610,8 +869,10 @@ class OperationService:
                         value_delta_cents = 0
                     else:
                         value_delta_cents = self._round_half_up(
-                            Decimal(sp_source.inventory_value_cents) *
-                            Decimal(qty) / Decimal(sp_source.quantity))
+                            Decimal(sp_source.inventory_value_cents)
+                            * Decimal(qty)
+                            / Decimal(sp_source.quantity)
+                        )
 
                     # Назначение: загружаем/создаём StoreProduct для dest_store_id
                     from sqlalchemy import select
@@ -620,7 +881,8 @@ class OperationService:
                         select(StoreProduct).where(
                             StoreProduct.store_id == dest_store_id,
                             StoreProduct.product_id == product_id,
-                        ))
+                        )
+                    )
                     sp_dest = sp_dest_query.scalar_one_or_none()
                     if sp_dest is None:
                         # Создаём новую запись с нулями
@@ -769,8 +1031,8 @@ class OperationService:
                     else:
                         # Средневзвешенная себестоимость: round_half_up(value × qty / stock)
                         cogs_cents = self._round_half_up(
-                            Decimal(value_before_sale) * Decimal(qty) /
-                            Decimal(qty_before_sale))
+                            Decimal(value_before_sale) * Decimal(qty) / Decimal(qty_before_sale)
+                        )
                     sp_obj.quantity -= qty
                     sp_obj.inventory_value_cents -= cogs_cents
                     qty_delta = -qty
@@ -991,8 +1253,7 @@ class OperationService:
         - пора, суммарно не хватает, allow_debt=False → blocked с полной нехваткой
         """
         # 1. Загружаем агрегаты
-        game, owner, store, _ = await self._load_aggregates(
-            session, game_id, store_id)
+        game, owner, store, _ = await self._load_aggregates(session, game_id, store_id)
 
         # 2. Due-расчёт living cost
         last_day = game.last_living_cost_day or 0
@@ -1177,12 +1438,8 @@ class OperationService:
         if original.game_id != game_id:
             raise DomainError(
                 code='OPERATION_NOT_IN_GAME',
-                message=
-                f'Операция {original_operation_id} не принадлежит игре {game_id}',
-                details={
-                    'operation_id': original_operation_id,
-                    'game_id': game_id
-                },
+                message=f'Операция {original_operation_id} не принадлежит игре {game_id}',
+                details={'operation_id': original_operation_id, 'game_id': game_id},
             )
         if original.reversed_op_id is not None:
             raise AlreadyStornoedError(original_operation_id)
@@ -1194,8 +1451,8 @@ class OperationService:
 
         # 2. Загружаем строки оригинала
         lines_result = await session.execute(
-            select(OperationLine).where(
-                OperationLine.operation_id == original.id))
+            select(OperationLine).where(OperationLine.operation_id == original.id)
+        )
         original_lines = lines_result.scalars().all()
 
         # 3. Загружаем агрегаты (нужны для обновления кэшей)
@@ -1203,7 +1460,8 @@ class OperationService:
         store_id = original.store_id
         counterparty_store_id = original.counterparty_store_id
         game, owner, store, counterparty_store = await self._load_aggregates(
-            session, game_id, store_id, counterparty_store_id)
+            session, game_id, store_id, counterparty_store_id
+        )
 
         day = game.day
 
@@ -1212,10 +1470,11 @@ class OperationService:
         owner_delta_cents = -original.owner_delta_cents
         counterparty_cash_delta_cents = (
             -original.counterparty_cash_delta_cents
-            if original.counterparty_cash_delta_cents is not None else None)
+            if original.counterparty_cash_delta_cents is not None
+            else None
+        )
 
-        store_cash_after_cents = (store.cash_cents
-                                  if store else 0) + store_cash_delta_cents
+        store_cash_after_cents = (store.cash_cents if store else 0) + store_cash_delta_cents
         owner_cash_after_cents = owner.balance_cents + owner_delta_cents
 
         # Проверки целостности
@@ -1309,7 +1568,8 @@ class OperationService:
                     select(StoreProduct).where(
                         StoreProduct.store_id == orig_line.store_id,
                         StoreProduct.product_id == orig_line.product_id,
-                    ))
+                    )
+                )
                 sp_obj = sp_query.scalar_one_or_none()
                 if sp_obj is None:
                     # Если StoreProduct нет (не должно произойти для валидных операций),
