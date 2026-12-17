@@ -785,6 +785,44 @@ class OperationService:
             lines=(),
         )
 
+    @staticmethod
+    def _plan_personal_expense(
+        *,
+        game_id: int,
+        day: int,
+        store_id: int | None,
+        owner: OwnerAccount,
+        store: Store | None,
+        amount_cents: int,
+        comment: str | None,
+        source: OperationSource,
+    ) -> PostingPlan:
+        """Планирует PERSONAL_EXPENSE: owner -amount, касса не меняется, строк нет.
+
+        Валидирует сумму (int64-мин, >= 1 копейки). Флаг allow_debt сюда не
+        протаскивается — решение о долге принимает публичный personal_expense.
+        """
+        validated_amount = OperationService._validate_amount(amount_cents, 'amount_cents')
+
+        owner_cash_after = owner.balance_cents - validated_amount
+        store_cash = store.cash_cents if store else 0
+
+        return PostingPlan(
+            op_type=OperationType.PERSONAL_EXPENSE,
+            game_id=game_id,
+            day=day,
+            store_id=store_id,
+            counterparty_store_id=None,
+            counterparty_cash_delta_cents=None,
+            store_cash_delta_cents=0,
+            store_cash_after_cents=store_cash,
+            owner_delta_cents=-validated_amount,
+            owner_cash_after_cents=owner_cash_after,
+            comment=comment,
+            source=source,
+            lines=(),
+        )
+
     # ======================================================================
     # Исполнитель: единственное место записи для 10 типов (0 ветвлений по op_type)
     # ======================================================================
@@ -1740,7 +1778,11 @@ class OperationService:
         # 1. Загружаем агрегаты
         game, owner, store, _ = await self._load_aggregates(session, game_id, store_id)
 
-        # 2. Due-расчёт living cost
+        # 2. Due-расчёт living cost.
+        # Семантика None -> 0 (дословно из прежнего execute_op-пути):
+        # last_living_cost_day=None и day >= interval -> пора платить.
+        # (Хелпер _is_living_cost_due из спайка трактует None как False и
+        # здесь НЕ используется — иначе сломались бы тесты charged.)
         last_day = game.last_living_cost_day or 0
         interval = game.living_cost_interval_days
         is_due = (game.day - last_day) >= interval
@@ -1754,7 +1796,8 @@ class OperationService:
                 operation=None,
             )
 
-        # 3. Проверяем доступность средств
+        # 3. Валидация суммы до любых ветвлений (как раньше: и charged, и blocked
+        # получают валидированную сумму)
         validated_amount = self._validate_amount(amount_cents, 'amount_cents')
 
         owner_balance = owner.balance_cents
@@ -1763,16 +1806,26 @@ class OperationService:
 
         if owner_balance >= validated_amount:
             # Можем оплатить только с личного счёта
-            op = await self.execute_op(
-                session,
-                game_id,
-                store_id,
-                OperationType.PERSONAL_EXPENSE,
+            plan = self._plan_personal_expense(
+                game_id=game_id,
+                day=game.day,
+                store_id=store_id,
+                owner=owner,
+                store=store,
                 amount_cents=validated_amount,
                 comment=comment,
                 source=source,
             )
+            op = await self._apply_plan(
+                session,
+                plan,
+                game=game,
+                owner=owner,
+                store=store,
+                counterparty_store=None,
+            )
             game.last_living_cost_day = game.day
+            await session.flush()
             return PersonalExpenseResult(
                 status='charged',
                 shortage_owner_cents=0,
@@ -1798,16 +1851,26 @@ class OperationService:
 
         if allow_debt:
             # Долговое списание (владелец уходит в минус)
-            op = await self.execute_op(
-                session,
-                game_id,
-                store_id,
-                OperationType.PERSONAL_EXPENSE,
+            plan = self._plan_personal_expense(
+                game_id=game_id,
+                day=game.day,
+                store_id=store_id,
+                owner=owner,
+                store=store,
                 amount_cents=validated_amount,
                 comment=comment,
                 source=source,
             )
+            op = await self._apply_plan(
+                session,
+                plan,
+                game=game,
+                owner=owner,
+                store=store,
+                counterparty_store=None,
+            )
             game.last_living_cost_day = game.day
+            await session.flush()
             return PersonalExpenseResult(
                 status='charged_debt',
                 shortage_owner_cents=shortage_owner,

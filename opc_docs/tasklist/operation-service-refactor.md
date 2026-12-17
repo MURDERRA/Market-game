@@ -79,12 +79,13 @@ ADR: `opc_docs/adr/operation-service-refactor.md`.
   - **Acceptance:** `_plan_investment` сохраняет порядок и аргументы ошибок: обе 0 → `InvalidAmountError`; отрицательные → `InvalidAmountError`; store-нехватка → `InsufficientStoreCashError`; owner-нехватка → `InsufficientOwnerBalanceError`. `test_investment_*` (4) зелёные; 39 зелёные; `ruff` чист.
   - **Выполнено 2026-12-17:** Добавлен `_plan_investment` (строки ~736–800), `investment` переведён на load→plan→apply. Все 68 тестов зелёные, ruff чист.
 
-- [ ] **8 (REFACTOR) — `personal_expense` (due-контур + `_plan_personal_expense`)**
+- [x] **8 (REFACTOR) — `personal_expense` (due-контур + `_plan_personal_expense`)**
   - **Ссылки:** план §Компоненты 3 и 6, шаг 2; `operation_service.py` 972–1079
   - **Acceptance:**
     - `_plan_personal_expense` принимает только amount + снимки и возвращает план owner −amount (проверка int64-минимума); **флаг `allow_debt` в планировщик не протаскивается**.
     - Публичный `personal_expense` сохраняет все 4 исхода и точную математику нехваток (`shortage_owner_cents`, `shortage_total_cents`, `options`, `operation`); при conducted-исходах `game.last_living_cost_day = game.day` ставится в той же транзакции + flush; `not_due`/`blocked` не пишут в журнал.
     - `test_personal_expense_*` (5) зелёные без изменения ожиданий; 39 зелёные; `ruff` чист; метод ≤120 строк (иначе — чистый решатель due в том же шаге).
+    - **Выполнено 2026-12-17:** due-расчёт сохранён инлайн с семантикой `last_living_cost_day or 0` (хелпер `_is_living_cost_due` из спайка None→False не совпадает с текущим поведением при day≥interval — тесты charged ставят last=None+day7); charged/charged_debt через `_plan_personal_expense`→`_apply_plan` + flush после `last_living_cost_day`; 69 тестов зелёных (39+29+1), ruff чист.
 
 - [ ] **9 (REFACTOR) — `internal_transfer` + counterparty-ветка `_apply_plan`**
   - **Ссылки:** план §Компоненты 3–4, шаг 3; `operation_service.py` 1134–1156, 429–437, 578–592; тест `test_internal_transfer_no_dest_store_rejected` (строка ~1377)
